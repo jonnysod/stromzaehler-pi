@@ -138,7 +138,9 @@ def _take_photo(path: str) -> None:
             [
                 "rpicam-still",
                 "--autofocus-mode", "manual",
-                "--lens-position", "22",
+                # +9 dpt close-up lens in front; 14 = best compromise across all digits
+                # (field curvature: edges peak at ~12, center at 15 = hardware max)
+                "--lens-position", "14",
                 "--rotation", "180",
                 "--width", "2304",
                 "--height", "1296",
