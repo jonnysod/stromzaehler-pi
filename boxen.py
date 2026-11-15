@@ -30,13 +30,13 @@ import tempfile
 # rot:   rotation around box center BEFORE crop. Positive = CCW.
 # ---------------------------------------------------------------------------
 BOXES = [
-    {"name": "d1", "x":   49, "y": 497, "w": 155, "h": 270, "level": None, "rot": 0},
-    {"name": "d2", "x":  277, "y": 467, "w": 155, "h": 290, "level": None, "rot": 0},
-    {"name": "d3", "x":  495, "y": 467, "w": 160, "h": 290, "level": None, "rot": 0},
-    {"name": "d4", "x":  722, "y": 457, "w": 173, "h": 290, "level": None, "rot": 0},
-    {"name": "d5", "x":  955, "y": 467, "w": 164, "h": 280, "level": None, "rot": 0},
-    {"name": "d6", "x": 1185, "y": 467, "w": 159, "h": 290, "level": None, "rot": 0},
-    {"name": "Z",  "x": 1457, "y": 470, "w": 120, "h": 235, "level": None, "rot": 0},
+    {"name": "d1", "x":  134, "y": 568, "w": 155, "h": 256, "level": None, "rot": 0},
+    {"name": "d2", "x":  371, "y": 566, "w": 155, "h": 260, "level": None, "rot": 0},
+    {"name": "d3", "x":  609, "y": 566, "w": 160, "h": 265, "level": None, "rot": 0},
+    {"name": "d4", "x":  858, "y": 566, "w": 158, "h": 270, "level": None, "rot": 0},
+    {"name": "d5", "x":  1100, "y": 567, "w": 149, "h": 265, "level": None, "rot": 0},
+    {"name": "d6", "x": 1338, "y": 565, "w": 144, "h": 270, "level": None, "rot": 0},
+    {"name": "Z",  "x": 1590, "y": 559, "w": 122, "h": 271, "level": None, "rot": 0},
 ]
 
 # ---------------------------------------------------------------------------
