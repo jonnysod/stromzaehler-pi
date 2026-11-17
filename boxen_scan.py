@@ -7,8 +7,9 @@ For every box in BOXES, SCAN_STEPS variants are read. Variant k removes
 k * SCAN_STEP_PX from one edge, the opposite edge stays fixed:
   top    -> y + cut, h - cut   (bottom edge fixed)
   bottom -> y,       h - cut   (top edge fixed)
-Each variant goes through the live pipeline (process_box + ocr_tif from
-boxen.py), so the read matches production.
+The variants come from read_box_variants() in boxen.py (box cropped once,
+variants cut from that crop, then level/pad/negate + ocr_tif as in the
+live path), so the read matches production and the multi-crop replay.
 
 Output:
   console                 - per box: cut, height, char, confidence
@@ -17,8 +18,8 @@ Output:
                             variant's moving edge and its read 'char (conf)'
                             to the right of that line
 
-Note: with rot != 0, crop_box rotates around the center of each variant,
-so the drawn lines only approximate the actual crop edges.
+With rot != 0 the full box is rotated once and the variants are cut from
+it, so the drawn lines match the actual crop edges.
 
 Usage:
     python3 boxen_scan.py foto.jpg            # trim from the top (default)
@@ -29,7 +30,7 @@ import os
 import subprocess
 import sys
 
-from boxen import BOXES, MAGICK, TMP, crop_box, process_box, ocr_tif
+from boxen import BOXES, MAGICK, TMP, crop_box, read_box_variants
 from boxen_test import FONT
 
 SCAN_STEPS = 10     # variants per box, k = 0 .. SCAN_STEPS-1
@@ -41,30 +42,13 @@ HEADER_H = 30       # px above the box for the box name
 POINTSIZE = 15      # must fit into SCAN_STEP_PX * SCALE line spacing
 
 
-def variants(b, side):
-    """Box b trimmed from `side` ('top'|'bottom') in SCAN_STEP_PX steps."""
-    out = []
-    for k in range(SCAN_STEPS):
-        cut = k * SCAN_STEP_PX
-        if b["h"] - cut <= 0:
-            break
-        if side == "top":
-            v = dict(b, y=b["y"] + cut, h=b["h"] - cut)
-        else:
-            v = dict(b, h=b["h"] - cut)
-        out.append((cut, v))
-    return out
-
-
 def scan_box(src, b, side):
-    """Returns [(cut, h, char, conf), ...] for all variants of box b."""
-    reads = []
-    for cut, v in variants(b, side):
-        tif = process_box(src, v, TMP)
-        char, conf = ocr_tif(tif)
-        os.remove(tif)
-        reads.append((cut, v["h"], char, conf))
-    return reads
+    """Returns [(cut, h, char, conf), ...] for all variants of box b,
+    cut 0 (the untrimmed box) first."""
+    variants = read_box_variants(
+        src, b, step=SCAN_STEP_PX, steps=SCAN_STEPS, sides=(side,)
+    )
+    return [(cut, b["h"] - cut, char, conf) for _side, cut, char, conf in variants]
 
 
 def edge_y(b, cut, side):

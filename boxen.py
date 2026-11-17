@@ -11,6 +11,9 @@ Exports:
   process_box() - crop + level + pad + negate -> OCR-ready TIFF (shared)
   ocr_tif()     - Tesseract on a TIFF -> (char, confidence)  (shared)
   read_boxes()  - photo -> {boxname: (char, confidence)}
+  read_box_variants() - multi-crop: one box trimmed from top/bottom in steps
+                        -> [(side, cut, char, confidence), ...]
+  select_max_conf()   - variants -> (char, confidence), rule v1
 """
 import math
 import os
@@ -118,21 +121,32 @@ def process_box(foto_path, box, tmp_dir):
     raw = os.path.join(tmp_dir, f"{box['name']}_raw.png")
     crop_box(foto_path, box, raw)
 
-    level = box.get("level")
+    out_path = os.path.join(tmp_dir, f"{box['name']}.tif")
+    _finish_tif(raw, box.get("level"), out_path)
+    os.unlink(raw)
+    return out_path
+
+
+def _finish_tif(raw, level, out_path, trim=None):
+    """level + pad + negate + grayscale on an already cropped box image.
+
+    trim: optional ImageMagick geometry 'WxH+X+Y', applied to `raw` first.
+    Lets multi-crop cut variants from one box crop instead of decoding the
+    full photo again for every variant. Level runs AFTER the trim, so each
+    variant is leveled on what it actually contains.
+    """
     args = [MAGICK, raw]
+    if trim:
+        args += ["-crop", trim, "+repage"]
     args += ["-level", level] if level is not None else ["-auto-level"]
     if PAD:
         args += ["-bordercolor", "black", "-border", str(PAD)]
     args += ["-negate", "-colorspace", "Gray", "-depth", "8", "-strip"]
-
-    out_path = os.path.join(tmp_dir, f"{box['name']}.tif")
     args.append(out_path)
     subprocess.run(
         args, check=True,
         capture_output=True, encoding="utf-8", errors="replace",
     )
-    os.unlink(raw)
-    return out_path
 
 
 def ocr_tif(tif_path, psm=PSM):
@@ -201,3 +215,61 @@ def read_boxes(foto_path, debug_label=None, debug_dir=None):
                 dst = os.path.join(debug_dir, f"{debug_label}_{box['name']}.tif")
                 shutil.copy2(tif_path, dst)
     return results
+
+
+# ---------------------------------------------------------------------------
+# Multi-crop: read one box in several trimmed variants
+# ---------------------------------------------------------------------------
+
+def read_box_variants(foto_path, box, step=10, steps=10, sides=("top", "bottom")):
+    """Read box in variants trimmed from the top and/or bottom edge.
+
+    The box is cropped (and rotated) from the photo ONCE; every variant is
+    cut from that small crop, then leveled, padded, negated and read like
+    in the live path (_finish_tif + ocr_tif).
+
+    Variant k (k = 1 .. steps-1) removes k * step px from one edge:
+      top    -> rows cut..h     (bottom edge fixed)
+      bottom -> rows 0..h-cut   (top edge fixed)
+    The untrimmed box (cut 0) is read once, as side 'full'.
+
+    Returns:
+      [(side, cut, char, conf), ...]  side in 'full' | 'top' | 'bottom',
+      'full' first, then each side in ascending cut. Variants that would
+      leave no rows are skipped.
+    """
+    reads = []
+    with tempfile.TemporaryDirectory(dir=TMP) as tmp_dir:
+        raw = os.path.join(tmp_dir, "raw.png")
+        crop_box(foto_path, box, raw)
+        tif = os.path.join(tmp_dir, "variant.tif")
+        w, h = box["w"], box["h"]
+
+        def read(side, cut, trim):
+            _finish_tif(raw, box.get("level"), tif, trim=trim)
+            char, conf = ocr_tif(tif)
+            reads.append((side, cut, char, conf))
+
+        read("full", 0, None)
+        for side in sides:
+            for k in range(1, steps):
+                cut = k * step
+                if h - cut <= 0:
+                    break
+                y = cut if side == "top" else 0
+                read(side, cut, f"{w}x{h - cut}+0+{y}")
+    return reads
+
+
+def select_max_conf(variants):
+    """Rule v1: the read with the highest confidence wins.
+
+    variants: [(side, cut, char, conf), ...] from read_box_variants().
+    Empty reads never win. Ties go to the earlier variant ('full' first).
+    Returns (char, conf), ("", 0) if every variant read empty.
+    """
+    best_char, best_conf = "", 0
+    for _side, _cut, char, conf in variants:
+        if char and conf > best_conf:
+            best_char, best_conf = char, conf
+    return best_char, best_conf
