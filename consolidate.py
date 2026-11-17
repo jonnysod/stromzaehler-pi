@@ -33,9 +33,13 @@ import math
 import os
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
-from tick import _acquire_lock, tick
+# tick (Kamera/GPIO) wird erst in consolidate() bzw. __main__ importiert, damit
+# der reine Kern compute_value() auch ohne Pi-Hardware importierbar ist
+# (Replay auf dem Mac).
 from config import (
     DATA_REPO_DIR,
     RING_BUFFER_PATH,
@@ -652,10 +656,88 @@ def _git_commit_push(timestamp_str: str, entry_dir: str,
 
 
 # ---------------------------------------------------------------------------
-# Hauptablauf
+# Reiner Kern: Frames -> Wert (keine Ein-/Ausgabe)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ValueResult:
+    """Ergebnis von compute_value().
+
+    wh     : Wh-Integer am Grenzframe, None = kein Entry
+    note   : z.B. "z_reconstructed_from_d6", sonst None
+    reason : warum kein Wert (nur gesetzt, wenn wh None ist)
+    Die übrigen Felder sind Zwischenergebnisse, die das Überschreiben des
+    Vorgänger-Entries (Abschnitt 7) wiederverwendet.
+    """
+    wh: Optional[int] = None
+    note: Optional[str] = None
+    reason: Optional[str] = None
+    tail_names: list = field(default_factory=list)
+    mounted: list = field(default_factory=list)
+    block: dict = field(default_factory=dict)
+    block_names: list = field(default_factory=list)
+
+
+def compute_value(frames: list,
+                  kip_min_conf: int = KIP_MIN_CONFIDENCE,
+                  kip_threshold: int = KIP_THRESHOLD,
+                  max_power_w: int = MAX_POWER_W,
+                  lookback: int = CONSOLIDATE_LOOKBACK) -> ValueResult:
+    """
+    Wert am Grenzframe (= frames[-1]) aus dem Puffer berechnen.
+
+    Reine Funktion: liest keine Dateien, ruft keine Kamera, schreibt nichts.
+    Der Live-Pfad (consolidate) und der Replay-Prüfstand rufen dieselbe
+    Funktion auf. Die Parameter haben die config-Werte als Default, damit der
+    Prüfstand sie variieren kann.
+    """
+    # ── Carry-first: Tail-Breite + Treppe bestimmen (Abschnitt 1+2) ──────
+    tail_names, mounted, _period = _determine_tail(
+        frames, kip_min_conf, kip_threshold, max_power_w
+    )
+    block_names = [n for n in BOX_NAMES if n not in tail_names]
+    log.info("Tail: %s  Block: %s", tail_names, block_names)
+
+    result = ValueResult(tail_names=tail_names, mounted=mounted,
+                         block_names=block_names)
+
+    if not mounted:
+        result.reason = "Kein solider Tail-Read im Puffer"
+        return result
+
+    cutoff_idx = max(0, len(frames) - lookback)
+    if mounted[-1][0] < cutoff_idx:
+        result.reason = (
+            f"Letzter solider Tail-Read liegt außerhalb der letzten {lookback} Frames"
+        )
+        return result
+
+    # ── Block voten ───────────────────────────────────────────────────────
+    result.block = _vote_block(frames, block_names)
+    log.info("Block-Vote: %s", result.block)
+
+    # ── Grenzwert auflösen (direkt oder einstufig rekonstruiert) ─────────
+    tail_str, note = _resolve_grenz_tail(frames, tail_names, mounted, kip_min_conf)
+    if tail_str is None:
+        result.reason = "Grenzwert nicht auflösbar (leeres Z, keine passende Rekonstruktion)"
+        return result
+
+    wh = _compose_wh(result.block, block_names, tail_str)
+    if wh is None:
+        result.reason = "Block-Vote unvollständig"
+        return result
+
+    result.wh, result.note = wh, note
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Hauptablauf (Ein-/Ausgabe um den Kern herum)
 # ---------------------------------------------------------------------------
 
 def consolidate() -> None:
+    from tick import tick  # Kamera/GPIO, nur im Live-Pfad
+
     now = datetime.now(timezone.utc)
     boundary = _floor_to_quarter(now)
     ts_folder = _fmt_folder(boundary)
@@ -673,39 +755,12 @@ def consolidate() -> None:
         return
     log.info("Puffer: %d Frames verfügbar.", len(frames))
 
-    # ── Carry-first: Tail-Breite + Treppe bestimmen (Abschnitt 1+2) ──────
-    tail_names, mounted, _period = _determine_tail(
-        frames, KIP_MIN_CONFIDENCE, KIP_THRESHOLD, MAX_POWER_W
-    )
-    block_names = [n for n in BOX_NAMES if n not in tail_names]
-    log.info("Tail: %s  Block: %s", tail_names, block_names)
-
-    if not mounted:
-        log.warning("Kein solider Tail-Read im Puffer – kein Entry geschrieben.")
+    # ── Wert berechnen (reiner Kern) ─────────────────────────────────────
+    result = compute_value(frames)
+    if result.wh is None:
+        log.warning("%s – kein Entry geschrieben.", result.reason)
         return
-
-    cutoff_idx = max(0, len(frames) - CONSOLIDATE_LOOKBACK)
-    if mounted[-1][0] < cutoff_idx:
-        log.warning(
-            "Letzter solider Tail-Read liegt außerhalb der letzten %d Frames – kein Entry.",
-            CONSOLIDATE_LOOKBACK,
-        )
-        return
-
-    # ── Block voten ───────────────────────────────────────────────────────
-    block = _vote_block(frames, block_names)
-    log.info("Block-Vote: %s", block)
-
-    # ── Grenzwert auflösen (direkt oder einstufig rekonstruiert) ─────────
-    tail_str, note = _resolve_grenz_tail(frames, tail_names, mounted, KIP_MIN_CONFIDENCE)
-    if tail_str is None:
-        log.warning("Grenzwert nicht auflösbar (leeres Z, keine passende Rekonstruktion) – kein Entry.")
-        return
-
-    wh_int = _compose_wh(block, block_names, tail_str)
-    if wh_int is None:
-        log.warning("Block-Vote unvollständig – kein Entry geschrieben.")
-        return
+    wh_int, note = result.wh, result.note
 
     log.info(
         "Endstand: %d Wh (%.1f kWh)%s", wh_int, wh_int / 1000,
@@ -727,8 +782,8 @@ def consolidate() -> None:
 
     # ── Vorherigen Entry ggf. mit jetzt verfügbaren Folgeframes korrigieren ─
     previous_overwritten = _maybe_overwrite_previous(
-        frames, tail_names, mounted, block, block_names,
-        previous_folder, previous_entry,
+        frames, result.tail_names, result.mounted, result.block,
+        result.block_names, previous_folder, previous_entry,
     )
 
     _git_commit_push(ts_entry, entry_dir, previous_folder, previous_overwritten)
@@ -740,6 +795,8 @@ def consolidate() -> None:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    from tick import _acquire_lock
+
     lock = _acquire_lock()
     if lock is None:
         log.info("Lock belegt – consolidate läuft noch. Beende.")
