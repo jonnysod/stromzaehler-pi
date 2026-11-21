@@ -12,9 +12,10 @@ Photos are given as paths: usually the series directory; files and glob
 patterns (quoted or unquoted) work too. File names must be the UTC
 timestamps written by foto_serie.py, e.g. 20261115T214052Z.jpg.
 
---at 'YYYY-MM-DD HH:MM' (local time) picks the consolidate moment: the
-boundary frame is the last photo up to and including that minute. Without
---at it is the last photo given. Like the live ring buffer, the run uses the
+--at (required) picks the consolidate moment: 'YYYY-MM-DD HH:MM' in local
+time makes the last photo up to and including that minute the boundary
+frame; '--at last' takes the last photo given. Like the live ring buffer,
+the run uses the
 last --buffer-size photos up to the boundary frame (default RING_BUFFER_SIZE;
 larger values are allowed for experiments, with a note). Without --expected
 the boundary photo is opened so you can read the meter value from it.
@@ -28,6 +29,8 @@ Examples:
       --at '2026-11-15 22:58' --buffer-size 15 --expected 0536682
   python3 replay_consolidate.py <series dir> --at '2026-11-17 18:15' \\
       --multi-crop-off --kipp-relative-confidence off --kipp-min-confidence 50
+  python3 replay_consolidate.py <series dir> --at last --buffer-size 5000 \\
+      --no-open    # read every photo once to fill the cache
 """
 import argparse
 import glob
@@ -106,7 +109,7 @@ def parse_at(text):
         except ValueError:
             continue
     else:
-        raise ValueError(f"--at must look like '2026-11-15 22:58', got {text!r}")
+        raise ValueError(f"--at must be 'last' or look like '2026-11-15 22:58', got {text!r}")
     return (local.astimezone() + timedelta(minutes=1)).astimezone(timezone.utc)
 
 
@@ -251,9 +254,10 @@ def main():
         epilog=f"Markers (final state per frame and rule): {MARK_LEGEND}")
     p.add_argument("photos", nargs="+",
                    help="series directory, photo files or glob patterns (UTC names)")
-    p.add_argument("--at", default=None,
-                   help="consolidate moment in LOCAL time, 'YYYY-MM-DD HH:MM'; "
-                        "boundary frame = last photo up to that minute (default: last photo)")
+    p.add_argument("--at", required=True,
+                   help="consolidate moment: 'YYYY-MM-DD HH:MM' in LOCAL time "
+                        "(boundary frame = last photo up to that minute), or 'last' "
+                        "(boundary frame = last photo given)")
     p.add_argument("--buffer-size", type=int, default=RING_BUFFER_SIZE,
                    help=f"ring buffer size: use the last N photos up to the boundary frame "
                         f"(default {RING_BUFFER_SIZE} = production)")
@@ -292,7 +296,8 @@ def main():
     dirs = {os.path.dirname(x) for x in photos}
     if len(dirs) > 1:
         p.error(f"photos from more than one directory: {sorted(dirs)}")
-    if a.at:
+    at_last = a.at.strip().lower() == "last"
+    if not at_last:
         try:
             cutoff = parse_at(a.at)
         except ValueError as e:
@@ -320,7 +325,7 @@ def main():
     label = {False: "off", True: "on"}
 
     # ── per-frame table ────────────────────────────────────────────────
-    if a.at:
+    if not at_last:
         gap_min = (parse_at(a.at) - timedelta(minutes=1) - _utc(names[-1]).replace(second=0)).total_seconds() / 60
         if gap_min >= 2:
             print(f"note: last photo up to {a.at} is from {_local(names[-1])} "
