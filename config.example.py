@@ -46,10 +46,16 @@ DEBUG_BOX_CROPS_DIR = "/home/jonny/stromzaehler-daten/debug_crops"
 # "Gut erkannt": ein Read zählt für die Treppe nur ab dieser Tesseract-Konfidenz.
 # Bewusst niedrig - korrekte Z-Reads haben bei Unschärfe oft conf ~5, Fehlreads
 # dagegen oft conf 0. An echten Daten nachtunen.
-KIP_MIN_CONFIDENCE = 5
+KIPP_MIN_CONFIDENCE = 5
 
-# So viele konsekutive, untereinander monotone Widerspruchs-Frames kippen den Anker.
-KIP_THRESHOLD = 3
+# Nach so vielen untereinander monotonen Widerspruchs-Frames (seit der letzten
+# ausreichend sicheren Bestätigung der Historie) wird der Anker gekippt.
+KIPP_AFTER = 3
+
+# Experimentell: Widerspruchs-Frames zählen nur, wenn ihre Konfidenz mindestens
+# so hoch ist wie die höchste der Lesungen, die beim Kippen verworfen würden.
+# Im Zufallstest schadete das; an echten Daten mit replay.py vergleichen.
+KIPP_RELATIVE_CONFIDENCE = False
 
 # Angenommene maximale Hauslast in Watt - bestimmt das Schritt-Limit pro Frame
 # (ceil(MAX_POWER_W * elapsed_min / 6000), 1-Minuten-Floor gegen NTP-Rückwärtssprünge).

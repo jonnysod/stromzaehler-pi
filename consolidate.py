@@ -11,8 +11,11 @@ Implementiert den korrigierten Algorithmus aus plan-consolidate-ergaenzung.md
     Z-Überlauf nur gemeinsam mit d6 beurteilbar ist - als gemeinsame Zahl
     behandelt, erzwingt das automatisch den "joint mit d6"-Check.
   - Kipp-Regel / Treppe (Abschnitt 2): legale Nachfolger hängen sich sofort
-    ein; Widersprüche brauchen drei konsekutive, monotone Bestätiger, um den
-    Anker rückwirkend zu kippen. Schützt gegen den +1-Ratchet-Fehler.
+    ein; Widersprüche brauchen drei monotone Bestätiger, um den Anker
+    rückwirkend zu kippen - notfalls bis vor die Saat (Fix A). Eine
+    Bestätigung der Historie setzt laufende Widersprüche nur zurück, wenn sie
+    mindestens so sicher gelesen ist wie der sicherste davon. Schützt gegen
+    den +1-Ratchet-Fehler und gegen eine falsche Saat.
   - Schritt-Limit pro Frame aus MAX_POWER_W, nicht aus dem 15-Minuten-Limit
     (Abschnitt 3).
   - Leeres Z am Grenzframe: einstufige Rekonstruktion über gevotetes D6
@@ -44,8 +47,9 @@ from config import (
     DATA_REPO_DIR,
     RING_BUFFER_PATH,
     CONSOLIDATE_LOOKBACK,
-    KIP_MIN_CONFIDENCE,
-    KIP_THRESHOLD,
+    KIPP_MIN_CONFIDENCE,
+    KIPP_AFTER,
+    KIPP_RELATIVE_CONFIDENCE,
     MAX_POWER_W,
     KEEP_PHOTO_PATH,
     INITIAL_VALUE,
@@ -209,10 +213,13 @@ def _find_rollback_base(history: list, first_candidate: tuple, period: int,
     den der Anker zurückgesetzt wird - alles danach (der Spike) war der Irrtum
     und wird verworfen, statt fälschlich als riesiger Vorwärts-Wrap vom Spike
     aus weitergerechnet zu werden.
+
+    None = kein Punkt passt, schon die Saat war falsch (-> Fix A im Aufrufer:
+    ganze Historie verwerfen).
     """
     _cidx, cval, _cconf, ct = first_candidate
     for pos in range(len(history) - 1, -1, -1):
-        _idx, val, _abs, t = history[pos]
+        _idx, val, _abs, t, _conf = history[pos]
         elapsed_min = (ct - t).total_seconds() / 60
         if elapsed_min <= 0:
             continue
@@ -223,9 +230,64 @@ def _find_rollback_base(history: list, first_candidate: tuple, period: int,
     return None
 
 
+def _try_kipp(history: list, candidates: list, kipp_after: int,
+              period: int, max_power_w: int, relative_confidence: bool = False):
+    """
+    Prüft, ob die gesammelten Widersprüche die Historie kippen dürfen.
+
+    Regel: die letzten kipp_after Kandidaten müssen untereinander eine
+    Treppe bilden. Rücksetzpunkt = jüngster Punkt der Historie, an den sie
+    legal anschließen; gibt es keinen, war schon die Saat falsch und die
+    ganze Historie wird verworfen (Fix A).
+
+    Mit relative_confidence (experimentell) zählen nur "starke" Kandidaten:
+    conf >= höchste Konfidenz der Historie, die beim Kippen verworfen würde
+    ("ein Gegenbeweis muss mindestens so sicher sein wie das, was er
+    verwirft"). Schwächere Kandidaten dazwischen werden übersprungen, brechen
+    die Folge aber nicht ab. Die Hürde hängt vom Rücksetzpunkt ab und der vom
+    ersten gewählten Kandidaten - daher iterativ: Hürde bestimmen, schwächere
+    Kandidaten aussortieren, erneut prüfen. Die Auswahl schrumpft dabei nur,
+    die Schleife endet also. Ohne relative_confidence ist die Hürde 0.
+
+    Rückgabe: (neue_historie, fix_a) nach dem Kippen, oder None (nicht
+    gekippt). fix_a = True, wenn die ganze Historie verworfen wurde.
+    """
+    strong = list(candidates)
+    while len(strong) >= kipp_after:
+        recent = strong[-kipp_after:]
+        if not _candidates_form_staircase(recent, period, max_power_w):
+            return None
+
+        base_pos = _find_rollback_base(history, recent[0], period, max_power_w)
+        kept = history[:base_pos + 1] if base_pos is not None else []
+        discarded = history[len(kept):]
+        required_conf = max((h[4] for h in discarded), default=0) if relative_confidence else 0
+
+        if all(conf >= required_conf for _i, _v, conf, _t in recent):
+            # Kippen. Fix A: passt kein Punkt der Historie (base_pos None),
+            # wird die ganze Historie verworfen und der erste Kandidat zur
+            # neuen Saat.
+            new_history = list(kept)
+            for cidx, cval, cconf, ct in recent:
+                if not new_history:
+                    new_history.append((cidx, cval, cval, ct, cconf))
+                    continue
+                _li, lv, la, _lt, _lc = new_history[-1]
+                cdiff = (cval - lv) % period
+                new_history.append((cidx, cval, la + cdiff, ct, cconf))
+            return new_history, base_pos is None
+
+        narrowed = [c for c in strong if c[2] >= required_conf]
+        if len(narrowed) == len(strong):
+            return None
+        strong = narrowed
+    return None
+
+
 def _unroll_tail_staircase(frames: list, tail_names: list,
-                            kip_min_conf: int, kip_threshold: int,
-                            max_power_w: int) -> list:
+                            kipp_min_confidence: int, kipp_after: int,
+                            max_power_w: int, relative_confidence: bool = False,
+                            trace: list = None) -> list:
     """
     Baut die Treppe über die Tail-Trajektorie (mod 10^len(tail_names)).
 
@@ -233,43 +295,63 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
     Aufnahmereihenfolge, nicht nach 't' sortiert - siehe Ergänzung Abschnitt 4).
 
     Pro Frame, zwei Tore:
-      Tor 1 "erkannt": Tail-Stellen vorhanden, conf >= kip_min_conf. Sonst
+      Tor 1 "erkannt": Tail-Stellen vorhanden, conf >= kipp_min_confidence. Sonst
         -> Frame übersprungen (zählt nirgends mit).
       Tor 2 "eingehängt":
         Fall A (legaler Nachfolger, Schritt <= Limit, mod-Wrap inklusive)
-          -> sofort eingehängt, Kandidatenliste geleert.
-        Fall B (Widerspruch) -> als Kandidat gesammelt. Erst wenn die letzten
-          kip_threshold Kandidaten selbst eine konsistente, monotone
-          Mini-Treppe bilden, wird die Mount-Historie auf den letzten dazu
-          passenden Punkt ZURÜCKGESETZT (der zwischenzeitliche Spike fällt
-          komplett raus, statt als Vorwärts-Wrap mitgerechnet zu werden) und
-          die Kandidaten werden ab dort neu eingehängt.
+          -> sofort eingehängt. Die Kandidatenliste wird nur geleert, wenn
+          diese Bestätigung mindestens so sicher gelesen ist wie der
+          sicherste gesammelte Widerspruch - sonst würde eine einzige
+          schwache Fehllesung, die zufällig zu einer falschen Historie passt,
+          eine laufende Korrektur zurücksetzen.
+        Fall B (Widerspruch) -> als Kandidat gesammelt. Gekippt wird, wenn
+          die letzten kipp_after Kandidaten eine monotone Mini-Treppe
+          bilden (s. _try_kipp; optional nur "starke" Kandidaten, siehe
+          KIPP_RELATIVE_CONFIDENCE). Die Mount-Historie wird dann auf den letzten
+          passenden Punkt ZURÜCKGESETZT (der Spike fällt komplett raus, statt
+          als Vorwärts-Wrap mitgerechnet zu werden), und die Kandidaten werden
+          ab dort neu eingehängt. Passt kein Punkt, war schon die Saat falsch:
+          die Historie wird ganz verworfen (Fix A).
 
     Der Anker für den jeweils nächsten Vergleich ist immer der letzte
     EINGEHÄNGTE Wert (= Ende der Mount-Historie), nie der letzte bloß erkannte.
+    Die Saat (erster solider Read) wird ungeprüft gesetzt - Fix A sorgt
+    dafür, dass auch sie gekippt werden kann.
 
     Rückgabe: mounted = [(frame_idx, absoluter_wert), ...], aufsteigend nach idx.
     absoluter_wert ist NICHT auf 'period' begrenzt - Werte >= period zeigen an,
     dass der Carry über diese Tail-Breite hinausläuft (s. _determine_tail).
+
+    trace (optional, nur Diagnose): wird pro Frame um einen Eintrag ergänzt,
+      {"idx", "step"} mit step "skip" (Tor 1 nicht passiert), "seed", "A", "B";
+      beim Kippen zusätzlich {"idx", "step": "kipp", "discarded": [idx, ...],
+      "mounted": [idx, ...], "fix_a": bool} - verworfene bzw. durch das
+      Kippen neu eingehängte Frames. Ändert nichts am Ergebnis.
     """
+    def note(**entry):
+        if trace is not None:
+            trace.append(entry)
+
     period = 10 ** len(tail_names)
-    history = []  # [(frame_idx, value_mod_period, absoluter_wert, t), ...]
-    candidates = []
+    history = []  # [(frame_idx, value_mod_period, absoluter_wert, t, conf), ...]
+    candidates = []  # [(frame_idx, value_mod_period, conf, t), ...]
 
     for idx, frame in enumerate(frames):
         value, conf = _frame_tail_value(frame, tail_names)
-        if value is None or conf < kip_min_conf:
+        if value is None or conf < kipp_min_confidence:
+            note(idx=idx, step="skip")
             continue  # Tor 1 nicht passiert
 
         t = _parse_frame_t(frame["t"])
 
         if not history:
             # Erster solider Read = Saat, wird gesetzt, nicht geprüft.
-            history.append((idx, value, value, t))
+            history.append((idx, value, value, t, conf))
             candidates = []
+            note(idx=idx, step="seed")
             continue
 
-        a_idx, a_val, a_abs, a_t = history[-1]
+        _a_idx, a_val, a_abs, a_t, _a_conf = history[-1]
         elapsed_min = (t - a_t).total_seconds() / 60
         limit = _digit_step_limit(elapsed_min, max_power_w)
         diff = (value - a_val) % period
@@ -278,28 +360,31 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
             # Fall A: legaler Nachfolger (auch bei Wrap, z.B. 9->0 mit diff=1
             # weil d6 Teil der gemeinsamen Zahl ist - "joint mit d6" automatisch
             # erzwungen, sonst wäre diff riesig und würde unten landen).
-            history.append((idx, value, a_abs + diff, t))
-            candidates = []
+            history.append((idx, value, a_abs + diff, t, conf))
+            note(idx=idx, step="A")
+            if candidates and conf >= max(c[2] for c in candidates):
+                candidates = []
         else:
             # Fall B: Widerspruch -> Kandidat sammeln, Historie bleibt vorerst stehen.
             candidates.append((idx, value, conf, t))
-            if len(candidates) >= kip_threshold:
-                recent = candidates[-kip_threshold:]
-                if _candidates_form_staircase(recent, period, max_power_w):
-                    base_pos = _find_rollback_base(history, recent[0], period, max_power_w)
-                    if base_pos is not None:
-                        history = history[:base_pos + 1]
-                        for cidx, cval, _cconf, ct in recent:
-                            _li, lv, la, lt = history[-1]
-                            cdiff = (cval - lv) % period
-                            history.append((cidx, cval, la + cdiff, ct))
-                    candidates = []
+            note(idx=idx, step="B")
+            kipped = _try_kipp(history, candidates, kipp_after, period,
+                               max_power_w, relative_confidence)
+            if kipped is not None:
+                new_history, fix_a = kipped
+                old_idx = {h[0] for h in history}
+                kept = {h[0] for h in new_history}
+                note(idx=idx, step="kipp", fix_a=fix_a,
+                     discarded=[h[0] for h in history if h[0] not in kept],
+                     mounted=[h[0] for h in new_history if h[0] not in old_idx])
+                history = new_history
+                candidates = []
 
-    return [(idx, abs_val) for idx, _val, abs_val, _t in history]
+    return [(idx, abs_val) for idx, _val, abs_val, _t, _conf in history]
 
 
-def _determine_tail(frames: list, kip_min_conf: int, kip_threshold: int,
-                     max_power_w: int):
+def _determine_tail(frames: list, kipp_min_confidence: int, kipp_after: int,
+                     max_power_w: int, relative_confidence: bool = False):
     """
     Findet die minimale Tail-Breite, die den beobachteten Carry vollständig
     trägt (Abschnitt 1). Startet immer zweistellig [d6, Z] - Z lässt sich nie
@@ -307,22 +392,25 @@ def _determine_tail(frames: list, kip_min_conf: int, kip_threshold: int,
     iterativ nach links (d5, d4, ...), solange der Carry über die aktuelle
     Breite hinausläuft.
 
-    Rückgabe: (tail_names, mounted, period) für die final passende Breite.
+    Rückgabe: (tail_names, mounted, period, trace) für die final passende
+    Breite. trace siehe _unroll_tail_staircase (nur Diagnose).
     """
     tail_names = ["d6", "Z"]
     widen_pool = list(TAIL_WIDEN_ORDER)
 
     while True:
         period = 10 ** len(tail_names)
+        trace = []
         mounted = _unroll_tail_staircase(
-            frames, tail_names, kip_min_conf, kip_threshold, max_power_w
+            frames, tail_names, kipp_min_confidence, kipp_after, max_power_w,
+            relative_confidence, trace,
         )
         if not mounted:
-            return tail_names, mounted, period  # kein solider Read überhaupt
+            return tail_names, mounted, period, trace  # kein solider Read überhaupt
 
         carry = mounted[-1][1] // period
         if carry == 0 or not widen_pool:
-            return tail_names, mounted, period
+            return tail_names, mounted, period, trace
 
         log.info(
             "Carry läuft über Tail %s hinaus (carry=%d) – erweitere nach links.",
@@ -336,7 +424,7 @@ def _determine_tail(frames: list, kip_min_conf: int, kip_threshold: int,
 # ---------------------------------------------------------------------------
 
 def _local_digit_vote(frames: list, name: str, end_idx: int, lookback: int,
-                       kip_min_conf: int) -> tuple:
+                       kipp_min_confidence: int) -> tuple:
     """Konfidenzgewichtete Mehrheit für 'name' über die letzten `lookback`
     Frames bis end_idx (inklusive). Für 'D6_grenz' wird lookback=1 verwendet
     (nur der Grenzframe selbst zählt, gegated durch Konfidenz) - ein größeres
@@ -347,13 +435,13 @@ def _local_digit_vote(frames: list, name: str, end_idx: int, lookback: int,
     readings = []
     for frame in frames[start:end_idx + 1]:
         char, conf = frame["reads"].get(name, ("", 0))
-        if conf >= kip_min_conf:
+        if conf >= kipp_min_confidence:
             readings.append((char, conf))
     return _weighted_vote(readings)
 
 
 def _reconstruct_grenz(frames: list, tail_names: list, mounted: list,
-                        kip_min_conf: int):
+                        kipp_min_confidence: int):
     """
     Einstufige Rekonstruktion: Grenzframe hat kein solides Z, aber evtl. ein
     solides D6. Anker = letztes Frame, in dem D6 UND Z solide im selben Bild
@@ -381,7 +469,7 @@ def _reconstruct_grenz(frames: list, tail_names: list, mounted: list,
     z_l = last_abs % 10
 
     d6_grenz, _conf = _local_digit_vote(
-        frames, "d6", grenz_idx, lookback=1, kip_min_conf=kip_min_conf
+        frames, "d6", grenz_idx, lookback=1, kipp_min_confidence=kipp_min_confidence
     )
     if not d6_grenz or not d6_grenz.isdigit():
         return None, None
@@ -404,7 +492,7 @@ def _reconstruct_grenz(frames: list, tail_names: list, mounted: list,
 
 
 def _resolve_grenz_tail(frames: list, tail_names: list, mounted: list,
-                         kip_min_conf: int):
+                         kipp_min_confidence: int):
     """
     Tail-Wert für den Grenzframe (= frames[-1]).
     Bevorzugt: Grenzframe wurde selbst in der Treppe eingehängt -> direkt verwenden.
@@ -421,7 +509,7 @@ def _resolve_grenz_tail(frames: list, tail_names: list, mounted: list,
     if last_idx == grenz_idx:
         return str(last_abs % period).zfill(len(tail_names)), None
 
-    return _reconstruct_grenz(frames, tail_names, mounted, kip_min_conf)
+    return _reconstruct_grenz(frames, tail_names, mounted, kipp_min_confidence)
 
 
 # ---------------------------------------------------------------------------
@@ -676,13 +764,15 @@ class ValueResult:
     mounted: list = field(default_factory=list)
     block: dict = field(default_factory=dict)
     block_names: list = field(default_factory=list)
+    trace: list = field(default_factory=list)  # Treppen-Protokoll, nur Diagnose
 
 
 def compute_value(frames: list,
-                  kip_min_conf: int = KIP_MIN_CONFIDENCE,
-                  kip_threshold: int = KIP_THRESHOLD,
+                  kipp_min_confidence: int = KIPP_MIN_CONFIDENCE,
+                  kipp_after: int = KIPP_AFTER,
                   max_power_w: int = MAX_POWER_W,
-                  lookback: int = CONSOLIDATE_LOOKBACK) -> ValueResult:
+                  lookback: int = CONSOLIDATE_LOOKBACK,
+                  relative_confidence: bool = KIPP_RELATIVE_CONFIDENCE) -> ValueResult:
     """
     Wert am Grenzframe (= frames[-1]) aus dem Puffer berechnen.
 
@@ -692,14 +782,14 @@ def compute_value(frames: list,
     Prüfstand sie variieren kann.
     """
     # ── Carry-first: Tail-Breite + Treppe bestimmen (Abschnitt 1+2) ──────
-    tail_names, mounted, _period = _determine_tail(
-        frames, kip_min_conf, kip_threshold, max_power_w
+    tail_names, mounted, _period, trace = _determine_tail(
+        frames, kipp_min_confidence, kipp_after, max_power_w, relative_confidence
     )
     block_names = [n for n in BOX_NAMES if n not in tail_names]
     log.info("Tail: %s  Block: %s", tail_names, block_names)
 
     result = ValueResult(tail_names=tail_names, mounted=mounted,
-                         block_names=block_names)
+                         block_names=block_names, trace=trace)
 
     if not mounted:
         result.reason = "Kein solider Tail-Read im Puffer"
@@ -717,7 +807,7 @@ def compute_value(frames: list,
     log.info("Block-Vote: %s", result.block)
 
     # ── Grenzwert auflösen (direkt oder einstufig rekonstruiert) ─────────
-    tail_str, note = _resolve_grenz_tail(frames, tail_names, mounted, kip_min_conf)
+    tail_str, note = _resolve_grenz_tail(frames, tail_names, mounted, kipp_min_confidence)
     if tail_str is None:
         result.reason = "Grenzwert nicht auflösbar (leeres Z, keine passende Rekonstruktion)"
         return result
