@@ -21,8 +21,11 @@ larger values are allowed for experiments, with a note). Without --expected
 the boundary photo is opened so you can read the meter value from it.
 
 Reading is expensive and cached per photo in <photo dir>/cache/; only photos
-not yet in the cache are read, in parallel. The cache key covers BOXES, PAD,
-PSM and the variant settings, so a change there re-reads automatically.
+not yet in the cache are read, in parallel. The cache keeps ALL crop variants
+per box (raw reads); the selection rule (today: select_max_conf, rule v1) is
+applied afterwards, when the frames are built, so selection rules can be
+compared without reading again. The cache key covers BOXES, PAD, PSM and the
+variant settings, so a change there re-reads automatically.
 
 Examples:
   python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 \\
@@ -129,16 +132,21 @@ def open_photo(path):
 # ---------------------------------------------------------------------------
 
 def _read_photo(job):
-    """Read one photo. Top-level so ProcessPoolExecutor can pickle it."""
+    """Read one photo -> {box: [[side, cut, char, conf], ...]} (raw variants).
+
+    Multi-crop: all variants from read_box_variants. Live read: one variant
+    ('full', 0), so both modes share one format. Top-level so
+    ProcessPoolExecutor can pickle it.
+    """
     path, multi, step, steps = job
     if multi:
-        reads = {
-            b["name"]: select_max_conf(read_box_variants(path, b, step=step, steps=steps))
+        variants = {
+            b["name"]: [list(v) for v in read_box_variants(path, b, step=step, steps=steps)]
             for b in BOXES
         }
     else:
-        reads = read_boxes(path)
-    return os.path.basename(path), {n: list(r) for n, r in reads.items()}
+        variants = {n: [["full", 0, c, k]] for n, (c, k) in read_boxes(path).items()}
+    return os.path.basename(path), variants
 
 
 def _cache_path(photo_dir, multi, step, steps):
@@ -149,7 +157,7 @@ def _cache_path(photo_dir, multi, step, steps):
     )
     digest = hashlib.sha256(key.encode()).hexdigest()[:10]
     mode = "multi" if multi else "single"
-    return os.path.join(photo_dir, "cache", f"reads_{mode}_{digest}.json")
+    return os.path.join(photo_dir, "cache", f"variants_{mode}_{digest}.json")
 
 
 def _save_cache(path, cache):
@@ -161,7 +169,8 @@ def _save_cache(path, cache):
 
 
 def load_reads(photos, cache_file, multi, step, steps, jobs):
-    """{photo name: {box: [char, conf]}} for all photos; missing ones are read."""
+    """{photo name: {box: [[side, cut, char, conf], ...]}} for all photos;
+    missing ones are read."""
     cache = {}
     if os.path.exists(cache_file):
         with open(cache_file) as f:
@@ -182,13 +191,19 @@ def load_reads(photos, cache_file, multi, step, steps, jobs):
     return cache
 
 
-def to_frames(photos, cache):
-    """Photos (time-ordered) -> frames in the format of tick.py."""
+def select_reads(cache, names, select=select_max_conf):
+    """Apply the selection rule: {name: {box: [char, conf]}} from raw variants."""
+    return {n: {box: list(select(variants)) for box, variants in cache[n].items()}
+            for n in names}
+
+
+def to_frames(photos, reads):
+    """Photos (time-ordered) + selected reads -> frames in the format of tick.py."""
     frames = []
     for p in photos:
         name = os.path.basename(p)
         ts = datetime.strptime(os.path.splitext(name)[0], NAME_FMT)
-        frames.append({"t": ts.strftime(FRAME_T_FMT), "reads": cache[name]})
+        frames.append({"t": ts.strftime(FRAME_T_FMT), "reads": reads[name]})
     return frames
 
 
@@ -314,7 +329,8 @@ def main():
     multi = not a.multi_crop_off
     cache_file = _cache_path(dirs.pop(), multi, a.crop_step_px, a.crop_variants)
     cache = load_reads(photos, cache_file, multi, a.crop_step_px, a.crop_variants, a.jobs)
-    frames = to_frames(photos, cache)
+    reads = select_reads(cache, names)
+    frames = to_frames(photos, reads)
 
     overrides = {k: v for k, v in (("kipp_min_confidence", a.kipp_min_confidence),
                                    ("kipp_after", a.kipp_after),
@@ -339,18 +355,18 @@ def main():
     col_w = {h: max(len(results[h].tail_names), 2) + 2 for h in variants}
     head = "  ".join(f"{label[h]:<{col_w[h]}}" for h in variants)
     print(f"{'photo (UTC)':<21} {'local':<8}  "
-          + " ".join(f"{n:<5}" for n in cache[names[0]]) + f"  {head}")
+          + " ".join(f"{n:<5}" for n in reads[names[0]]) + f"  {head}")
     for i, name in enumerate(names):
-        reads = " ".join(f"{c or '?'}({k:>2})" for c, k in cache[name].values())
+        row = " ".join(f"{c or '?'}({k:>2})" for c, k in reads[name].values())
         cols = "  ".join(
-            f"{tail_read(cache[name], results[h].tail_names):>{col_w[h] - 2}} {marks[h][i][0]}"
+            f"{tail_read(reads[name], results[h].tail_names):>{col_w[h] - 2}} {marks[h][i][0]}"
             for h in variants)
         notes = []
         for h in variants:
             for e in marks[h][i][1]:
                 tag = f"[{label[h]}] " if len(variants) > 1 else ""
                 notes.append(f"↺ {tag}{_kipp_text(e, names)}")
-        print(f"{name:<21} {_local(name):<8}  {reads}  {cols}  {'  '.join(notes)}".rstrip())
+        print(f"{name:<21} {_local(name):<8}  {row}  {cols}  {'  '.join(notes)}".rstrip())
     print(f"Markers (final state): {MARK_LEGEND}")
 
     # ── result ─────────────────────────────────────────────────────────
