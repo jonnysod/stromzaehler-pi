@@ -4,9 +4,15 @@ Single source of truth for box calibration and digit OCR.
 
 Exports:
   BOXES         - calibrated box definitions (7 digits)
+  REF_ANCHOR    - anchor of the photo BOXES were calibrated on
+  ANCHOR_VERSION - bump when find_anchor changes (cache keys)
   MAGICK        - ImageMagick binary ('magick' on Mac, 'convert' on Pi)
   TMP           - platform-safe temp dir (not hardcoded /tmp)
   PAD           - uniform black quiet-zone border (px) added before OCR
+  AnchorError   - raised when the meter can't be located in a photo
+  find_anchor() - photo -> where the meter sits (point, tilt, scale)
+  place_boxes() - anchor -> BOXES moved onto that photo
+  locate_boxes() - photo -> (boxes for this photo, anchor); find + place + check
   crop_box()    - canonical crop + rotate around box center
   process_box() - crop + level + pad + negate -> OCR-ready TIFF (shared)
   ocr_tif()     - Tesseract on a TIFF -> (char, confidence)  (shared)
@@ -20,6 +26,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+
+import numpy as np
 
 # ---------------------------------------------------------------------------
 # Box calibration (single edit point)
@@ -41,6 +49,18 @@ BOXES = [
     {"name": "d6", "x": 1338, "y": 565, "w": 144, "h": 270, "level": None, "rot": 0},
     {"name": "Z",  "x": 1590, "y": 559, "w": 122, "h": 271, "level": None, "rot": 0},
 ]
+
+# Anchor of the photo BOXES were calibrated on (see find_anchor). BOXES and
+# REF_ANCHOR belong together: BOXES say where the digits sit in THAT photo,
+# REF_ANCHOR says where the meter sat in it. Every photo measures its own
+# anchor and the boxes are moved by the difference (locate_boxes), so a
+# camera that shifted a bit needs no recalibration.
+# After calibrating BOXES on a new photo: boxen_anchor.py <photo> --anchor-only
+#   x, y   : left edge of the white Z frame, on the band's top edge (px)
+#   angle  : tilt of the band, degrees, positive = clockwise on screen
+#   band   : band height (px) = scale reference
+# Reference photo: serie-20261115/20261116T145001Z.jpg
+REF_ANCHOR = {"x": 1552.8, "y": 466.4, "angle": 0.42, "band": 452.0}
 
 # ---------------------------------------------------------------------------
 # Platform / OCR constants
@@ -102,6 +122,266 @@ def crop_box(src, b, out):
         ],
         check=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Anchor: where does the meter sit in this photo?
+# ---------------------------------------------------------------------------
+# The camera shifts a little now and then (tape mount, re-mounting). Instead
+# of recalibrating BOXES, every photo locates two features that are always in
+# the picture and have strong contrast:
+#   1. top and bottom edge of the dark digit band -> tilt, y, scale (height)
+#   2. left edge of the white frame around Z      -> x
+# Only relative measures are used (edges, local prominence), no absolute gray
+# levels, so uneven IR lighting and haze don't throw it off.
+#
+# Values marked "x band" are fractions of the measured band height and scale
+# with the camera distance. Values in px are tied to the capture resolution.
+
+# Bump whenever find_anchor's result can change, so caches keyed on it
+# (replay_consolidate.py) re-read instead of serving reads from old boxes.
+ANCHOR_VERSION = 1
+
+_EDGE_STRIPS = 16           # vertical strips across the image for the edge fit
+_EDGE_MARGIN = 0.05         # x image width: skipped on each side (dark corners)
+_EDGE_SIGMA = 4.0           # px, smoothing of a strip's row profile
+_EDGE_MIN_BAND = 0.15       # x image height: bottom edge at least this far below top
+_EDGE_OUTLIER = 4.0         # px off the fitted line -> strip ignored
+_EDGE_MIN_STRIPS = 8        # fewer strips left on a line -> no anchor
+_EDGE_MAX_SKEW = 1.0        # degrees: top and bottom edge must be this parallel
+
+_FRAME_INSET = 0.1          # x band: rows used for the frame search start/end this far inside
+_FRAME_PCT = 10             # per-column percentile: high only where (almost) all rows are bright
+_FRAME_LEFT = (0.27, 0.13)  # x band: left neighbourhood a frame column is compared to
+_FRAME_PROMINENCE = 0.5     # x (brightest - median column): how much brighter than the left
+_FRAME_REFINE = 0.05        # x band: window for the sub-pixel edge position
+
+ANCHOR_MAX_SCALE_DEV = 0.10  # band height may differ from REF_ANCHOR by this fraction
+ANCHOR_MAX_ANGLE_DEV = 3.0   # degrees of tilt difference to REF_ANCHOR
+ROT_STEP = 0.1               # moved box rot is rounded to this many degrees
+
+
+class AnchorError(Exception):
+    """The meter could not be located, or the result is implausible.
+    Reading with unmoved boxes would give systematic misreads, so callers
+    skip the photo instead."""
+
+
+def _load_gray(path):
+    """Photo -> 2-D float32 array of gray values (0..255), via ImageMagick."""
+    data = subprocess.run(
+        [MAGICK, path, "-colorspace", "Gray", "-depth", "8", "pgm:-"],
+        capture_output=True, check=True,
+    ).stdout
+    # PGM header: 'P5' width height maxval, whitespace separated, then one
+    # whitespace byte and the raster.
+    tokens, i = [], 0
+    while len(tokens) < 4:
+        while data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b"#":
+            i = data.index(b"\n", i)
+            continue
+        j = i
+        while not data[j:j + 1].isspace():
+            j += 1
+        tokens.append(data[i:j])
+        i = j
+    w, h = int(tokens[1]), int(tokens[2])
+    return np.frombuffer(data, np.uint8, w * h, i + 1).reshape(h, w).astype(np.float32)
+
+
+def _smooth(v, sigma):
+    r = max(1, int(3 * sigma))
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    padded = np.pad(v, r, mode="edge")
+    return np.convolve(padded, k / k.sum(), mode="valid")
+
+
+def _subpixel(d, i):
+    """Offset of the true extremum next to index i (parabola through 3 points)."""
+    if 0 < i < len(d) - 1:
+        den = d[i - 1] - 2 * d[i] + d[i + 1]
+        if den:
+            return 0.5 * (d[i - 1] - d[i + 1]) / den
+    return 0.0
+
+
+def _robust_line(xs, ys, what):
+    """Line y = m*x + c through the strip measurements, outliers dropped.
+
+    Theil-Sen (median of pairwise slopes) for the first guess, so a few
+    strips that caught the wrong edge don't tilt it; then least squares on
+    the strips within _EDGE_OUTLIER px of that guess."""
+    xs, ys = np.asarray(xs, float), np.asarray(ys, float)
+    i, j = np.triu_indices(len(xs), 1)
+    m = np.median((ys[j] - ys[i]) / (xs[j] - xs[i]))
+    c = np.median(ys - m * xs)
+    keep = np.abs(ys - (m * xs + c)) <= _EDGE_OUTLIER
+    if keep.sum() < _EDGE_MIN_STRIPS:
+        raise AnchorError(f"{what}: only {keep.sum()}/{len(xs)} strips agree")
+    m, c = np.polyfit(xs[keep], ys[keep], 1)
+    return m, c
+
+
+def _band_edges(img):
+    """Top and bottom edge of the digit band as lines (m, c), y = m*x + c."""
+    h, w = img.shape
+    gap = int(h * _EDGE_MIN_BAND)
+    bounds = np.linspace(w * _EDGE_MARGIN, w * (1 - _EDGE_MARGIN),
+                         _EDGE_STRIPS + 1).astype(int)
+    xs, tops, bots = [], [], []
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        d = np.gradient(_smooth(img[:, a:b].mean(axis=1), _EDGE_SIGMA))
+        t = int(np.argmin(d[:h - gap]))              # bright -> dark going down
+        bt = t + gap + int(np.argmax(d[t + gap:]))   # dark -> bright below it
+        xs.append((a + b) / 2)
+        tops.append(t + _subpixel(d, t))
+        bots.append(bt + _subpixel(d, bt))
+    top = _robust_line(xs, tops, "band top edge")
+    bot = _robust_line(xs, bots, "band bottom edge")
+    skew = abs(math.degrees(math.atan(top[0]) - math.atan(bot[0])))
+    if skew > _EDGE_MAX_SKEW:
+        raise AnchorError(f"band edges not parallel ({skew:.1f} deg)")
+    return top, bot
+
+
+def _frame_edge(img, top, bot):
+    """x of the left edge of the white Z frame.
+
+    Inside the band, the frame is the first place where a column is bright
+    over (almost) its whole height: digits are bright only in part of the
+    window, with black above and below. A low percentile per column keeps
+    exactly that; the frame then stands out against its left neighbourhood.
+    """
+    h, w = img.shape
+    xs = np.array([0, w - 1])
+    tops, bots = np.polyval(top, xs), np.polyval(bot, xs)
+    band = float(np.mean(bots - tops))
+    y0 = int(tops.max() + _FRAME_INSET * band)
+    y1 = int(bots.min() - _FRAME_INSET * band)
+    if y1 - y0 < 10:
+        raise AnchorError("band too thin or too tilted for the frame search")
+    rows = img[y0:y1]
+    k = rows.shape[0] * _FRAME_PCT // 100
+    p = _smooth(np.partition(rows, k, axis=0)[k], 2)
+
+    far, near = int(_FRAME_LEFT[0] * band), int(_FRAME_LEFT[1] * band)
+    csum = np.concatenate([[0.0], np.cumsum(p)])
+    x = np.arange(far, w)
+    left = (csum[x - near] - csum[x - far]) / (far - near)
+    threshold = _FRAME_PROMINENCE * (p.max() - np.median(p))
+    hits = np.nonzero(p[far:] - left > threshold)[0]
+    if not len(hits):
+        raise AnchorError("white Z frame not found")
+    x0 = int(hits[0]) + far
+
+    # Sub-pixel: where the profile crosses halfway between the dark left
+    # neighbourhood and the bright frame.
+    r = max(2, int(_FRAME_REFINE * band))
+    mid = (left[x0 - far] + p[x0:x0 + r].max()) / 2
+    for xi in range(max(1, x0 - r), min(w, x0 + r)):
+        if p[xi - 1] < mid <= p[xi]:
+            return float(xi - 1 + (mid - p[xi - 1]) / (p[xi] - p[xi - 1]))
+    return float(x0)
+
+
+def find_anchor(foto_path):
+    """Where the meter sits in this photo.
+
+    Returns {"x", "y", "angle", "band", "img_w", "img_h"}:
+      x, y   - left edge of the white Z frame, on the band's top edge (px)
+      angle  - band tilt, degrees, positive = clockwise on screen
+               (same sense as a box's rot)
+      band   - band height at x (px), the scale reference
+      img_w, img_h - photo size
+    Raises AnchorError if a feature isn't found.
+    """
+    img = _load_gray(foto_path)
+    top, bot = _band_edges(img)
+    x = _frame_edge(img, top, bot)
+    y = float(np.polyval(top, x))
+    return {
+        "x": x, "y": y,
+        "angle": math.degrees((math.atan(top[0]) + math.atan(bot[0])) / 2),
+        "band": float(np.polyval(bot, x)) - y,
+        "img_w": img.shape[1], "img_h": img.shape[0],
+    }
+
+
+def place_boxes(anchor, boxes=None, ref=None):
+    """Move boxes calibrated at `ref` onto a photo whose anchor is `anchor`.
+
+    Each box center keeps its position relative to the anchor point, turned
+    by the tilt difference and scaled by the band height ratio. w and h only
+    scale (1.00 while the camera distance stays the same), rot gets the tilt
+    difference added. Defaults: BOXES and REF_ANCHOR.
+    Returns new box dicts; the inputs are not changed.
+    """
+    boxes = BOXES if boxes is None else boxes
+    ref = REF_ANCHOR if ref is None else ref
+    s = anchor["band"] / ref["band"]
+    da = anchor["angle"] - ref["angle"]
+    cos, sin = math.cos(math.radians(da)), math.sin(math.radians(da))
+    placed = []
+    for b in boxes:
+        dx = b["x"] + b["w"] / 2 - ref["x"]
+        dy = b["y"] + b["h"] / 2 - ref["y"]
+        cx = anchor["x"] + s * (dx * cos - dy * sin)
+        cy = anchor["y"] + s * (dx * sin + dy * cos)
+        w, h = round(b["w"] * s), round(b["h"] * s)
+        rot = round(round((b.get("rot", 0) + da) / ROT_STEP) * ROT_STEP, 2)
+        placed.append({**b, "x": round(cx - w / 2), "y": round(cy - h / 2),
+                       "w": w, "h": h, "rot": rot if rot else 0})
+    return placed
+
+
+def check_anchor(anchor, ref=None):
+    """Raise AnchorError if the anchor is too far from REF_ANCHOR to trust."""
+    ref = REF_ANCHOR if ref is None else ref
+    scale = anchor["band"] / ref["band"]
+    if abs(scale - 1) > ANCHOR_MAX_SCALE_DEV:
+        raise AnchorError(f"band height {anchor['band']:.0f} px vs {ref['band']:.0f} "
+                          f"in REF_ANCHOR (scale {scale:.2f})")
+    da = anchor["angle"] - ref["angle"]
+    if abs(da) > ANCHOR_MAX_ANGLE_DEV:
+        raise AnchorError(f"tilt differs by {da:+.1f} deg from REF_ANCHOR")
+
+
+def check_boxes(boxes, img_w, img_h):
+    """Raise AnchorError if crop_box would need pixels outside the photo
+    (ImageMagick would silently clip the crop and shift the digit)."""
+    for b in boxes:
+        if b.get("rot", 0):
+            pad = int(math.hypot(b["w"], b["h"]) / 2) + 2
+            cx, cy = b["x"] + b["w"] // 2, b["y"] + b["h"] // 2
+            x0, y0, x1, y1 = cx - pad, cy - pad, cx + pad, cy + pad
+        else:
+            x0, y0, x1, y1 = b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]
+        if x0 < 0 or y0 < 0 or x1 > img_w or y1 > img_h:
+            raise AnchorError(f"box {b['name']} would reach outside the photo")
+
+
+def locate_boxes(foto_path):
+    """Boxes for this photo: find its anchor, check it, move BOXES onto it.
+
+    Returns (boxes, anchor). Raises AnchorError when the photo can't be
+    trusted; then no box is read at all (an empty read hurts less than a
+    systematic misread).
+    """
+    anchor = find_anchor(foto_path)
+    check_anchor(anchor)
+    boxes = place_boxes(anchor)
+    check_boxes(boxes, anchor["img_w"], anchor["img_h"])
+    return boxes, anchor
+
+
+def anchor_shift(anchor, ref=None):
+    """One line: how far this photo's meter sits from REF_ANCHOR."""
+    ref = REF_ANCHOR if ref is None else ref
+    return (f"dx={anchor['x'] - ref['x']:+.1f} dy={anchor['y'] - ref['y']:+.1f} "
+            f"rot={anchor['angle'] - ref['angle']:+.2f}° "
+            f"scale={anchor['band'] / ref['band']:.3f}")
 
 
 # ---------------------------------------------------------------------------
@@ -187,11 +467,14 @@ def ocr_tif(tif_path, psm=PSM):
     return best_char, best_conf
 
 
-def read_boxes(foto_path, debug_label=None, debug_dir=None):
+def read_boxes(foto_path, debug_label=None, debug_dir=None, boxes=None):
     """Read all 7 boxes from the photo.
 
     Params:
       foto_path   - path to the full original photo (JPG)
+      boxes       - boxes to read; None = locate_boxes(foto_path), i.e.
+                    BOXES moved onto this photo (raises AnchorError if the
+                    meter can't be located). Pass BOXES to read them unmoved.
       debug_label - basic-format timestamp prefix, e.g. '20260625T143001Z'.
                     With debug_dir set, the leveled TIFF (exactly what
                     Tesseract saw) is copied to
@@ -206,9 +489,11 @@ def read_boxes(foto_path, debug_label=None, debug_dir=None):
     Temp files are always cleaned up. Debug copies stay (retention via
     systemd-tmpfiles, not in code).
     """
+    if boxes is None:
+        boxes, _anchor = locate_boxes(foto_path)
     results = {}
     with tempfile.TemporaryDirectory(dir=TMP) as tmp_dir:
-        for box in BOXES:
+        for box in boxes:
             tif_path = process_box(foto_path, box, tmp_dir)
             results[box["name"]] = ocr_tif(tif_path)
             if debug_label and debug_dir:

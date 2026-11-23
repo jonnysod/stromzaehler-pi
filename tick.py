@@ -12,7 +12,9 @@ Pro Lauf (__main__):
 
 tick(keep_photo):
   1. Foto aufnehmen (IR-LED an/aus, rpicam-still)
-  2. Alle 7 Boxen lesen (read_boxes aus boxen.py)
+  2. Zähler im Foto finden (locate_boxes: Anker vs REF_ANCHOR, BOXES verschoben),
+     dann alle 7 Boxen lesen (read_boxes aus boxen.py). Ohne Anker kein Frame:
+     unverschobene Boxen würden systematisch falsch lesen.
   3. Frame bauen und an Ring-Puffer anhängen (cap RING_BUFFER_SIZE, atomar)
   4. Foto verwerfen (keep_photo=False) oder am festen Pfad liegen lassen (True)
 
@@ -39,7 +41,7 @@ from datetime import datetime, timezone
 
 import RPi.GPIO as GPIO
 
-from boxen import read_boxes
+from boxen import anchor_shift, locate_boxes, read_boxes
 from config import (
     DATA_REPO_DIR,
     RING_BUFFER_PATH,
@@ -238,12 +240,15 @@ def tick(keep_photo: bool = False) -> None:
 
     try:
         _take_photo(foto_path)
+        boxes, anchor = locate_boxes(foto_path)   # AnchorError -> kein Frame
         reads = read_boxes(
             foto_path,
             debug_label=debug_label,
             debug_dir=DEBUG_BOX_CROPS_DIR if DEBUG_BOX_CROPS else None,
+            boxes=boxes,
         )
-        log.info("Frame %s: %s", _fmt(now), {k: v for k, v in reads.items()})
+        log.info("Frame %s: %s  anchor %s", _fmt(now),
+                 {k: v for k, v in reads.items()}, anchor_shift(anchor))
     except Exception as e:
         log.error("Aufnahme oder OCR fehlgeschlagen: %s", e)
         if cleanup_foto:

@@ -21,17 +21,21 @@ Output:
 With rot != 0 the full box is rotated once and the variants are cut from
 it, so the drawn lines match the actual crop edges.
 
+The boxes are moved onto the photo via its anchor, like in production;
+--no-anchor-calculation uses BOXES unmoved (see boxen_test.py).
+
 Usage:
     python3 boxen_scan.py foto.jpg            # trim from the top (default)
     python3 boxen_scan.py foto.jpg --bottom   # trim from the bottom
+    python3 boxen_scan.py foto.jpg --no-anchor-calculation
 """
 
 import os
 import subprocess
 import sys
 
-from boxen import BOXES, MAGICK, TMP, crop_box, read_box_variants
-from boxen_test import FONT
+from boxen import MAGICK, TMP, crop_box, read_box_variants
+from boxen_test import FONT, boxes_for
 
 SCAN_STEPS = 10     # variants per box, k = 0 .. SCAN_STEPS-1
 SCAN_STEP_PX = 10   # moving edge shifts by this much per step
@@ -97,14 +101,14 @@ def make_column(src, b, reads, side, out):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python3 boxen_scan.py <foto.jpg> [--bottom]")
+        print("Usage: python3 boxen_scan.py <foto.jpg> [--bottom] [--no-anchor-calculation]")
         sys.exit(1)
 
     src = sys.argv[1]
     if not os.path.isfile(src):
         print(f"File not found: {src}")
         sys.exit(1)
-    unknown = [a for a in sys.argv[2:] if a != "--bottom"]
+    unknown = [a for a in sys.argv[2:] if a not in ("--bottom", "--no-anchor-calculation")]
     if unknown:
         print(f"Unknown option(s): {' '.join(unknown)}")
         sys.exit(1)
@@ -113,11 +117,13 @@ def main():
     base = os.path.splitext(os.path.basename(src))[0]
     out_png = f"{base}_scan_{side}.png"
 
+    boxes, _anchor = boxes_for(src, "--no-anchor-calculation" in sys.argv[2:])
+
     columns = []
-    for b in BOXES:
+    for b in boxes:
         reads = scan_box(src, b, side)
 
-        print(f"\n{b['name']}  (y={b['y']}, h={b['h']}, trim from {side})")
+        print(f"\n{b['name']}  (x={b['x']}, y={b['y']}, h={b['h']}, trim from {side})")
         print("   cut     h   char  conf")
         for cut, h, char, conf in reads:
             print(f"  {cut:4d}  {h:4d}   {char or '?':>4}  {conf:4d}")

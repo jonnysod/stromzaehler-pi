@@ -24,8 +24,15 @@ Reading is expensive and cached per photo in <photo dir>/cache/; only photos
 not yet in the cache are read, in parallel. The cache keeps ALL crop variants
 per box (raw reads); the selection rule (today: select_max_conf, rule v1) is
 applied afterwards, when the frames are built, so selection rules can be
-compared without reading again. The cache key covers BOXES, PAD, PSM and the
-variant settings, so a change there re-reads automatically.
+compared without reading again. The cache key covers BOXES, REF_ANCHOR,
+ANCHOR_VERSION, PAD, PSM and the variant settings, so a change there re-reads
+automatically.
+
+Like production, every photo's boxes are moved onto it via its anchor
+(locate_boxes), so a camera that shifted during the series is followed.
+A photo whose anchor isn't found counts as read empty (all boxes ''), as tick
+would skip it; it is reported while reading. --no-anchor-calculation reads
+BOXES unmoved (separate cache).
 
 Examples:
   python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 \\
@@ -47,7 +54,8 @@ import sys
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from boxen import BOXES, PAD, PSM, read_boxes, read_box_variants, select_max_conf
+from boxen import (ANCHOR_VERSION, BOXES, PAD, PSM, REF_ANCHOR, AnchorError,
+                   locate_boxes, read_boxes, read_box_variants, select_max_conf)
 from config import RING_BUFFER_SIZE
 from consolidate import compute_value
 
@@ -138,21 +146,31 @@ def _read_photo(job):
     ('full', 0), so both modes share one format. Top-level so
     ProcessPoolExecutor can pickle it.
     """
-    path, multi, step, steps = job
+    path, multi, step, steps, anchor = job
+    name = os.path.basename(path)
+    boxes = BOXES
+    if anchor:
+        try:
+            boxes, _anchor = locate_boxes(path)
+        except AnchorError as e:
+            print(f"  {name}: no anchor ({e}) -> read as empty", file=sys.stderr)
+            return name, {b["name"]: [["full", 0, "", 0]] for b in BOXES}
     if multi:
         variants = {
             b["name"]: [list(v) for v in read_box_variants(path, b, step=step, steps=steps)]
-            for b in BOXES
+            for b in boxes
         }
     else:
-        variants = {n: [["full", 0, c, k]] for n, (c, k) in read_boxes(path).items()}
-    return os.path.basename(path), variants
+        variants = {n: [["full", 0, c, k]]
+                    for n, (c, k) in read_boxes(path, boxes=boxes).items()}
+    return name, variants
 
 
-def _cache_path(photo_dir, multi, step, steps):
+def _cache_path(photo_dir, multi, step, steps, anchor):
     key = json.dumps(
         {"boxes": BOXES, "pad": PAD, "psm": PSM,
-         "multi": multi, "step": step, "steps": steps},
+         "multi": multi, "step": step, "steps": steps,
+         "anchor": {"version": ANCHOR_VERSION, "ref": REF_ANCHOR} if anchor else None},
         sort_keys=True,
     )
     digest = hashlib.sha256(key.encode()).hexdigest()[:10]
@@ -168,7 +186,7 @@ def _save_cache(path, cache):
     os.replace(tmp, path)
 
 
-def load_reads(photos, cache_file, multi, step, steps, jobs):
+def load_reads(photos, cache_file, multi, step, steps, anchor, jobs):
     """{photo name: {box: [[side, cut, char, conf], ...]}} for all photos;
     missing ones are read."""
     cache = {}
@@ -180,7 +198,7 @@ def load_reads(photos, cache_file, multi, step, steps, jobs):
     if missing:
         print(f"Reading {len(missing)} photos with {jobs} processes "
               f"({'multi-crop' if multi else 'live read'}) ...", file=sys.stderr)
-        job_list = [(p, multi, step, steps) for p in missing]
+        job_list = [(p, multi, step, steps, anchor) for p in missing]
         with ProcessPoolExecutor(max_workers=jobs) as ex:
             for n, (name, reads) in enumerate(ex.map(_read_photo, job_list), 1):
                 cache[name] = reads
@@ -286,6 +304,8 @@ def main():
                    help="multi-crop: px trimmed more per variant (default 10)")
     p.add_argument("--crop-variants", type=int, default=10,
                    help="multi-crop: variants per side incl. untrimmed (default 10)")
+    p.add_argument("--no-anchor-calculation", action="store_true",
+                   help="read BOXES unmoved instead of moving them onto each photo via its anchor")
     p.add_argument("--jobs", type=int, default=os.cpu_count(),
                    help="parallel processes for reading (default: all cores)")
     p.add_argument("--kipp-relative-confidence", choices=["off", "on", "both"], default="both",
@@ -327,8 +347,10 @@ def main():
     last = photos[-1]
 
     multi = not a.multi_crop_off
-    cache_file = _cache_path(dirs.pop(), multi, a.crop_step_px, a.crop_variants)
-    cache = load_reads(photos, cache_file, multi, a.crop_step_px, a.crop_variants, a.jobs)
+    anchor = not a.no_anchor_calculation
+    cache_file = _cache_path(dirs.pop(), multi, a.crop_step_px, a.crop_variants, anchor)
+    cache = load_reads(photos, cache_file, multi, a.crop_step_px, a.crop_variants,
+                       anchor, a.jobs)
     reads = select_reads(cache, names)
     frames = to_frames(photos, reads)
 
@@ -350,7 +372,8 @@ def main():
         print(f"note: --buffer-size {a.buffer_size} > RING_BUFFER_SIZE {RING_BUFFER_SIZE}, "
               f"not like production")
     print(f"{len(frames)} frames, {_local(names[0])} ... {_local(names[-1])} local time  "
-          f"({'multi-crop' if multi else 'live read'})")
+          f"({'multi-crop' if multi else 'live read'}, "
+          f"{'boxes via anchor' if anchor else 'BOXES unmoved'})")
     # One column per rule: tail value this frame read + its final marker.
     col_w = {h: max(len(results[h].tail_names), 2) + 2 for h in variants}
     head = "  ".join(f"{label[h]:<{col_w[h]}}" for h in variants)

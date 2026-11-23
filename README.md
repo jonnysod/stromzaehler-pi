@@ -17,11 +17,12 @@ Instead of relying on a single photo, `consolidate.py` evaluates the **sequence*
 
 | File | Purpose |
 |---|---|
-| `boxen.py` | Digit box calibration (`BOXES`) and OCR |
+| `boxen.py` | Digit box calibration (`BOXES`, `REF_ANCHOR`), locating the meter per photo, OCR |
 | `tick.py` | Per-minute collector |
 | `consolidate.py` | Quarter-hour evaluation and commit |
 | `dashboard.py`, `templates/index.html` | Flask dashboard |
 | `boxen_test.py` | Calibration helper |
+| `boxen_anchor.py` | Prints `BOXES` + `REF_ANCHOR` moved onto a given photo |
 | `config.example.py` | Template for `config.py` |
 
 ## Setup
@@ -29,7 +30,7 @@ Instead of relying on a single photo, `consolidate.py` evaluates the **sequence*
 Requires a Raspberry Pi with a Camera Module 3 NoIR and an IR LED on GPIO 17.
 
 ```bash
-sudo apt install git imagemagick tesseract-ocr python3-flask python3-rpi.gpio
+sudo apt install git imagemagick tesseract-ocr python3-flask python3-rpi.gpio python3-numpy
 cp config.example.py config.py   # set paths and initial reading
 ```
 
@@ -49,6 +50,15 @@ python3 boxen_test.py photo.jpg --ocr
 ```
 
 This produces an overlay image and a contact sheet. Adjust `BOXES` in `boxen.py` until every digit sits centered in its box.
+
+The camera may shift a little over time. Every photo therefore locates the meter itself (top/bottom edge of the digit band and the left edge of the white frame around the tenths digit) and moves `BOXES` by the difference to `REF_ANCHOR`, the anchor of the photo `BOXES` were calibrated on. Photos where the meter can't be located are skipped. To calibrate on a new reference photo:
+
+```bash
+python3 boxen_test.py photo.jpg --ocr --no-anchor-calculation   # adjust BOXES unmoved
+python3 boxen_anchor.py photo.jpg --anchor-only                 # matching REF_ANCHOR
+```
+
+`python3 boxen_anchor.py photo.jpg` prints the current `BOXES` moved onto that photo, together with its `REF_ANCHOR` (paste both).
 
 Once the boxes sit right, `python3 measure_levels.py photo.jpg` measures the brightness range per box and suggests a fixed `level` for each entry.
 
