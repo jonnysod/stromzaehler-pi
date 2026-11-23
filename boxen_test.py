@@ -29,7 +29,7 @@ import subprocess
 import sys
 
 from boxen import (BOXES, MAGICK, TMP, PSM as LIVE_PSM, AnchorError, anchor_shift,
-                   crop_box, locate_boxes, ocr_tif, process_box)
+                   box_corners, crop_box, locate_boxes, ocr_tif, process_box)
 
 # Overlay only: lifts the dark display field so the digits under the boxes
 # are visible. Does NOT affect the boxes themselves.
@@ -66,17 +66,8 @@ def make_overlay(src, out, boxes, anchor=None):
         rot = b.get("rot", 0)
         if rot:
             # The box matching the CCW-rotated crop is rotated CW around its
-            # center in the original. Compute corners explicitly (screen
-            # coords, y down):
-            cx, cy = b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
-            hw, hh = b["w"] / 2, b["h"] / 2
-            a = math.radians(rot)
-            cos, sin = math.cos(a), math.sin(a)
-            pts = []
-            for dx, dy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
-                px = cx + dx * cos - dy * sin
-                py = cy + dx * sin + dy * cos
-                pts.append(f"{px:.0f},{py:.0f}")
+            # center in the original (box_corners, same center as crop_box).
+            pts = [f"{px:.0f},{py:.0f}" for px, py in box_corners(b)]
             cmd += ["-draw", "polygon " + " ".join(pts)]
         else:
             cmd += ["-draw",

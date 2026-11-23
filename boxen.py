@@ -14,6 +14,7 @@ Exports:
   place_boxes() - anchor -> BOXES moved onto that photo
   locate_boxes() - photo -> (boxes for this photo, anchor); find + place + check
   crop_box()    - canonical crop + rotate around box center
+  box_corners() - the 4 photo corners of a (rotated) box, as crop_box reads it
   process_box() - crop + level + pad + negate -> OCR-ready TIFF (shared)
   ocr_tif()     - Tesseract on a TIFF -> (char, confidence)  (shared)
   read_boxes()  - photo -> {boxname: (char, confidence)}
@@ -92,8 +93,10 @@ PSM = "8"
 def crop_box(src, b, out):
     """Crop box b from src into out.
 
-    With rot != 0 the full image is rotated generously around the box center
-    before cropping, so no corner is lost to clipping. Positive rot = CCW.
+    With rot != 0 the photo is rotated around the box center and only the box
+    itself is rendered (distort viewport), in one step: no helper region that
+    could reach past the photo edge. Pixels outside the photo come out black.
+    Positive rot = CCW.
     """
     rot = b.get("rot", 0)
     if not rot:
@@ -104,20 +107,19 @@ def crop_box(src, b, out):
         )
         return
 
-    # Crop a generous square around the center (half-diagonal margin) so no
-    # corner is missing after rotation, rotate, then cut the real box.
-    pad = int(math.hypot(b["w"], b["h"]) / 2) + 2
+    # SRT with an explicit center keeps the photo's coordinate frame, so the
+    # viewport is simply the box. Center x + w//2 (not w/2) matches the
+    # earlier crop-square-then-rotate version pixel for pixel.
     cx, cy = b["x"] + b["w"] // 2, b["y"] + b["h"] // 2
-    side = pad * 2
-    bx, by = pad - b["w"] // 2, pad - b["h"] // 2
     subprocess.run(
         [
             MAGICK, src,
-            "-crop", f"{side}x{side}+{cx - pad}+{cy - pad}", "+repage",
             "-virtual-pixel", "black",
-            "-distort", "SRT", str(-rot),  # SRT positive = CW -> negate for CCW
+            "-set", "option:distort:viewport",
+            f"{b['w']}x{b['h']}+{b['x']}+{b['y']}",
+            # SRT positive = CW -> negate for CCW
+            "-distort", "SRT", f"{cx},{cy} 1 {-rot}",
             "+repage",
-            "-crop", f"{b['w']}x{b['h']}+{bx}+{by}", "+repage",
             out,
         ],
         check=True,
@@ -140,7 +142,7 @@ def crop_box(src, b, out):
 
 # Bump whenever find_anchor's result can change, so caches keyed on it
 # (replay_consolidate.py) re-read instead of serving reads from old boxes.
-ANCHOR_VERSION = 1
+ANCHOR_VERSION = 2   # 2: crop_box via distort viewport, box-corner bounds check
 
 _EDGE_STRIPS = 16           # vertical strips across the image for the edge fit
 _EDGE_MARGIN = 0.05         # x image width: skipped on each side (dark corners)
@@ -348,18 +350,30 @@ def check_anchor(anchor, ref=None):
         raise AnchorError(f"tilt differs by {da:+.1f} deg from REF_ANCHOR")
 
 
+def box_corners(b):
+    """The 4 corners of box b in the photo (screen coords, y down), rotated
+    like crop_box reads it: a positive rot box is turned clockwise around
+    its center. Shared with boxen_test.py's overlay."""
+    cx, cy = b["x"] + b["w"] // 2, b["y"] + b["h"] // 2
+    a = math.radians(b.get("rot", 0))
+    cos, sin = math.cos(a), math.sin(a)
+    return [
+        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+        for dx, dy in ((b["x"] - cx, b["y"] - cy),
+                       (b["x"] + b["w"] - cx, b["y"] - cy),
+                       (b["x"] + b["w"] - cx, b["y"] + b["h"] - cy),
+                       (b["x"] - cx, b["y"] + b["h"] - cy))
+    ]
+
+
 def check_boxes(boxes, img_w, img_h):
-    """Raise AnchorError if crop_box would need pixels outside the photo
-    (ImageMagick would silently clip the crop and shift the digit)."""
+    """Raise AnchorError if a box (with its rotation) reaches outside the
+    photo. crop_box would fill that part black, and an unrotated -crop would
+    even be clipped and shift the digit."""
     for b in boxes:
-        if b.get("rot", 0):
-            pad = int(math.hypot(b["w"], b["h"]) / 2) + 2
-            cx, cy = b["x"] + b["w"] // 2, b["y"] + b["h"] // 2
-            x0, y0, x1, y1 = cx - pad, cy - pad, cx + pad, cy + pad
-        else:
-            x0, y0, x1, y1 = b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]
-        if x0 < 0 or y0 < 0 or x1 > img_w or y1 > img_h:
-            raise AnchorError(f"box {b['name']} would reach outside the photo")
+        for x, y in box_corners(b):
+            if x < 0 or y < 0 or x > img_w or y > img_h:
+                raise AnchorError(f"box {b['name']} would reach outside the photo")
 
 
 def locate_boxes(foto_path):
