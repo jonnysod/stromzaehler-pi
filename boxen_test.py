@@ -35,9 +35,10 @@ from boxen import (BOXES, MAGICK, TMP, PSM as LIVE_PSM, AnchorError, anchor_shif
 # are visible. Does NOT affect the boxes themselves.
 DISPLAY_LEVEL = "0%,55%"
 
-# Experiment knob: defaults to the live PSM so the calibration read matches
-# production. Change only to try other modes during calibration ("10", "13").
-PSM = LIVE_PSM
+# Experiment knob: None reads every box with its live psm (box "psm" key, else
+# the live default), so the calibration read matches production. Set e.g. "10"
+# only to force one mode on all boxes during calibration.
+PSM = None
 
 
 def _find_font():
@@ -130,7 +131,7 @@ def make_contact_ocr(src, out, boxes):
     tiles, reads = [], []
     for b in boxes:
         tif = process_box(src, b, TMP)          # negated, padded, grayscale
-        char, conf = ocr_tif(tif, PSM)
+        char, conf = ocr_tif(tif, PSM or b.get("psm", LIVE_PSM))
         reads.append((b["name"], char, conf))
         label = f"{b['name']}: {char or '?'} ({conf})"
         tile = os.path.join(TMP, f"_ocr_{b['name']}.png")
@@ -205,7 +206,7 @@ def main():
         ocr_png = f"{base}_ocr.png"
         reads = make_contact_ocr(src, ocr_png, boxes)
         print(f"written: {ocr_png}  (negated + padded, what Tesseract sees)")
-        print(f"\nOCR per box (Tesseract --psm {PSM}):")
+        print(f"\nOCR per box (Tesseract --psm {PSM or 'per box'}):")
         for name, char, conf in reads:
             print(f"  {name}: {char!r:6} conf={conf}")
         print("  result: " + "".join(c if c else "?" for _, c, _ in reads))

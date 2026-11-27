@@ -44,11 +44,11 @@ import numpy as np
 BOXES = [
     {"name": "d1", "x":  134, "y": 568, "w": 155, "h": 256, "level": None, "rot": 0},
     {"name": "d2", "x":  371, "y": 566, "w": 155, "h": 260, "level": None, "rot": 0},
-    {"name": "d3", "x":  609, "y": 566, "w": 160, "h": 265, "level": None, "rot": 0},
-    {"name": "d4", "x":  858, "y": 566, "w": 158, "h": 270, "level": None, "rot": 0},
-    {"name": "d5", "x":  1100, "y": 567, "w": 149, "h": 265, "level": None, "rot": 0},
-    {"name": "d6", "x": 1338, "y": 565, "w": 144, "h": 270, "level": None, "rot": 0},
-    {"name": "Z",  "x": 1590, "y": 559, "w": 122, "h": 271, "level": None, "rot": 0},
+    {"name": "d3", "x":  609, "y": 566, "w": 160, "h": 265, "level": None, "rot": 0, "psm": "10"},
+    {"name": "d4", "x":  858, "y": 566, "w": 158, "h": 270, "level": None, "rot": 0, "psm": "10"},
+    {"name": "d5", "x":  1100, "y": 567, "w": 149, "h": 265, "level": None, "rot": 0, "psm": "10"},
+    {"name": "d6", "x": 1338, "y": 565, "w": 144, "h": 270, "level": None, "rot": 0, "psm": "10"},
+    {"name": "Z",  "x": 1590, "y": 559, "w": 122, "h": 271, "level": None, "rot": 0, "psm": "10"},
 ]
 
 # Anchor of the photo BOXES were calibrated on (see find_anchor). BOXES and
@@ -83,6 +83,8 @@ PAD = 40
 # Default Tesseract page-segmentation mode. psm-8 ('single word') locates the
 # digit blob itself instead of assuming a centered glyph (psm-10), which drops
 # edge-filling digits. Needs PAD to avoid confident misreads.
+# A box can override it with its own "psm" key: psm-8 often finds no word in
+# the narrow '1' (or reads it as 7), psm-10 reads it; d1/d2 read better with 8.
 PSM = "8"
 
 
@@ -509,7 +511,7 @@ def read_boxes(foto_path, debug_label=None, debug_dir=None, boxes=None):
     with tempfile.TemporaryDirectory(dir=TMP) as tmp_dir:
         for box in boxes:
             tif_path = process_box(foto_path, box, tmp_dir)
-            results[box["name"]] = ocr_tif(tif_path)
+            results[box["name"]] = ocr_tif(tif_path, box.get("psm", PSM))
             if debug_label and debug_dir:
                 dst = os.path.join(debug_dir, f"{debug_label}_{box['name']}.tif")
                 shutil.copy2(tif_path, dst)
@@ -546,7 +548,7 @@ def read_box_variants(foto_path, box, step=10, steps=10, sides=("top", "bottom")
 
         def read(side, cut, trim):
             _finish_tif(raw, box.get("level"), tif, trim=trim)
-            char, conf = ocr_tif(tif)
+            char, conf = ocr_tif(tif, box.get("psm", PSM))
             reads.append((side, cut, char, conf))
 
         read("full", 0, None)
