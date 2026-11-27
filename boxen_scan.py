@@ -24,17 +24,22 @@ it, so the drawn lines match the actual crop edges.
 The boxes are moved onto the photo via its anchor, like in production;
 --no-anchor-calculation uses BOXES unmoved (see boxen_test.py).
 
+Each box is read with its live psm (its "psm" key in BOXES, else PSM);
+--psm forces one mode for all scanned boxes, --box scans only some boxes.
+
 Usage:
     python3 boxen_scan.py foto.jpg            # trim from the top (default)
     python3 boxen_scan.py foto.jpg --bottom   # trim from the bottom
+    python3 boxen_scan.py foto.jpg --box d4 Z --psm 8
     python3 boxen_scan.py foto.jpg --no-anchor-calculation
 """
 
+import argparse
 import os
 import subprocess
 import sys
 
-from boxen import MAGICK, TMP, crop_box, read_box_variants
+from boxen import BOXES, MAGICK, PSM, TMP, crop_box, read_box_variants
 from boxen_test import FONT, boxes_for
 
 SCAN_STEPS = 10     # variants per box, k = 0 .. SCAN_STEPS-1
@@ -88,7 +93,7 @@ def make_column(src, b, reads, side, out):
     if FONT:
         cmd += ["-stroke", "none", "-fill", "yellow", "-font", FONT,
                 "-pointsize", str(POINTSIZE + 3),
-                "-annotate", "+6+4", b["name"],
+                "-annotate", "+6+4", f"{b['name']}  psm {b.get('psm', PSM)}",
                 "-pointsize", str(POINTSIZE)]
         for cut, _h, char, conf in reads:
             y = edge_y(b, cut, side)
@@ -100,30 +105,42 @@ def make_column(src, b, reads, side, out):
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python3 boxen_scan.py <foto.jpg> [--bottom] [--no-anchor-calculation]")
-        sys.exit(1)
+    names = [b["name"] for b in BOXES]
+    p = argparse.ArgumentParser(
+        description="Read every box trimmed step by step from the top or bottom.")
+    p.add_argument("foto", help="photo to scan")
+    p.add_argument("--bottom", action="store_true",
+                   help="trim from the bottom (default: from the top)")
+    p.add_argument("--box", nargs="+", choices=names, metavar="NAME",
+                   help=f"scan only these boxes, e.g. --box d4 Z (default: all of {' '.join(names)})")
+    p.add_argument("--psm", choices=["8", "10"],
+                   help="force this Tesseract psm for all scanned boxes "
+                        "(default: each box's live psm)")
+    p.add_argument("--no-anchor-calculation", action="store_true",
+                   help="read BOXES unmoved instead of moving them via the anchor")
+    a = p.parse_args()
 
-    src = sys.argv[1]
+    src = a.foto
     if not os.path.isfile(src):
         print(f"File not found: {src}")
         sys.exit(1)
-    unknown = [a for a in sys.argv[2:] if a not in ("--bottom", "--no-anchor-calculation")]
-    if unknown:
-        print(f"Unknown option(s): {' '.join(unknown)}")
-        sys.exit(1)
-    side = "bottom" if "--bottom" in sys.argv[2:] else "top"
+    side = "bottom" if a.bottom else "top"
 
     base = os.path.splitext(os.path.basename(src))[0]
-    out_png = f"{base}_scan_{side}.png"
+    out_png = f"{base}_scan_{side}" + (f"_psm{a.psm}" if a.psm else "") + ".png"
 
-    boxes, _anchor = boxes_for(src, "--no-anchor-calculation" in sys.argv[2:])
+    boxes, _anchor = boxes_for(src, a.no_anchor_calculation)
+    if a.box:
+        boxes = [b for b in boxes if b["name"] in a.box]
+    if a.psm:
+        boxes = [{**b, "psm": a.psm} for b in boxes]
 
     columns = []
     for b in boxes:
         reads = scan_box(src, b, side)
 
-        print(f"\n{b['name']}  (x={b['x']}, y={b['y']}, h={b['h']}, trim from {side})")
+        print(f"\n{b['name']}  (x={b['x']}, y={b['y']}, h={b['h']}, trim from {side}, "
+              f"psm {b.get('psm', PSM)})")
         print("   cut     h   char  conf")
         for cut, h, char, conf in reads:
             print(f"  {cut:4d}  {h:4d}   {char or '?':>4}  {conf:4d}")
