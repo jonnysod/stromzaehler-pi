@@ -12,14 +12,21 @@ Two values per reference time:
                 when the later run itself writes an entry
 A value is 'richtig' when it equals stand_min or stand_max of the reference.
 
-Reads come from the replay_consolidate cache (multi-crop, selection rule v1).
-By default the cache for the CURRENT BOXES/PAD/PSM is used and photos missing
+Values are Wh; for the comparison they are cut to the 7 meter digits
+(100 Wh, rounded down), like the reference.
+
+Reads come from the replay_consolidate cache of the chosen --reader
+(default READER from config.py): jomjol (raw model outputs, gate applied
+when the frames are built) or tesseract (multi-crop, selection rule v1).
+By default the cache for the CURRENT configuration is used and photos missing
 from it are read first (slow the first time). --cache evaluates an existing
-cache file instead, e.g. an older configuration as a baseline, without reading.
+cache file of that reader instead, e.g. an older configuration as a baseline,
+without reading.
 
 Examples:
   python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115
-  python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 \\
+  python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --reader tesseract
+  python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --reader tesseract \\
       --cache ~/dev/stromzaehler-testdaten/serie-20261115/cache/variants_multi_5e37d8a254.json
 """
 import argparse
@@ -29,7 +36,8 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 
-from config import RING_BUFFER_SIZE
+from boxen import READERS
+from config import GATE_MIN_CONF, READER, RING_BUFFER_SIZE
 from consolidate import _compose_wh, _frame_idx_nearest, _resolve_tail_at, compute_value
 from replay_consolidate import (_cache_path, _utc, collect_photos, load_reads,
                                 select_reads, to_frames)
@@ -63,8 +71,13 @@ def _corrected(sofort, later_frames, later, t):
 def main():
     p = argparse.ArgumentParser(description="Evaluate the photo series against referenz.csv.")
     p.add_argument("series", help="series directory with the photos and referenz.csv")
+    p.add_argument("--reader", choices=READERS, default=READER,
+                   help=f"how the digits are read (default: config.py, {READER})")
     p.add_argument("--cache", default=None,
-                   help="evaluate this cache file instead of the one for the current BOXES")
+                   help="evaluate this cache file (of --reader) instead of the one "
+                        "for the current configuration")
+    p.add_argument("--gate-min-conf", type=int, default=None,
+                   help="gate 1 (default: GATE_MIN_CONF[reader] from config.py)")
     p.add_argument("--no-anchor-calculation", action="store_true",
                    help="read BOXES unmoved (only without --cache)")
     p.add_argument("--jobs", type=int, default=os.cpu_count(),
@@ -85,9 +98,11 @@ def main():
         cache_file = a.cache
     else:
         anchor = not a.no_anchor_calculation
-        cache_file = _cache_path(series, True, 10, 10, anchor)
-        cache = load_reads(photos, cache_file, True, 10, 10, anchor, a.jobs)
-    frames_all = to_frames(photos, select_reads(cache, names))
+        cache_file = _cache_path(series, a.reader, True, 10, 10, anchor)
+        cache = load_reads(photos, cache_file, a.reader, True, 10, 10, anchor, a.jobs)
+    frames_all = to_frames(photos, select_reads(cache, names, a.reader, a.gate_min_conf),
+                           a.reader)
+    params = {k: v for k, v in (("gate_min_conf", a.gate_min_conf),) if v is not None}
     utcs = [_utc(n) for n in names]
 
     def buffer_up_to(t):
@@ -96,17 +111,19 @@ def main():
         return frames_all[max(0, end - RING_BUFFER_SIZE):end]
 
     with open(os.path.join(series, "referenz.csv")) as f:
-        refs = [r for r in csv.DictReader(f) if r["foto_vorhanden"] == "ja"]
+        refs = list(csv.DictReader(f))
 
-    print(f"cache: {os.path.basename(cache_file)}   {len(refs)} reference times")
+    gate = GATE_MIN_CONF[a.reader] if a.gate_min_conf is None else a.gate_min_conf
+    print(f"reader: {a.reader}   cache: {os.path.basename(cache_file)}   "
+          f"gate {gate}   {len(refs)} reference times")
     for rel in (False, True):
         counts = {k: {"richtig": 0, "falsch": 0, "kein_wert": 0} for k in ("sofort", "korrigiert")}
         for ref in refs:
             t = datetime.strptime(ref["zeit_utc"], REF_T_FMT).replace(tzinfo=timezone.utc)
             frames = buffer_up_to(t)
-            sofort = _fmt(compute_value(frames, relative_confidence=rel).wh)
+            sofort = _fmt(compute_value(frames, relative_confidence=rel, **params).wh)
             later_frames = buffer_up_to(t + RUN_EVERY)
-            later = compute_value(later_frames, relative_confidence=rel)
+            later = compute_value(later_frames, relative_confidence=rel, **params)
             korr = _corrected(sofort, later_frames, later, t)
             vs, vk = _verdict(sofort, ref), _verdict(korr, ref)
             counts["sofort"][vs] += 1

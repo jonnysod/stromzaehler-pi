@@ -5,8 +5,15 @@ would have looked at a given moment, run compute_value on it, show what the
 staircase did per frame, and compare with the reading on the boundary photo.
 
 Pipeline:
-  photos  ->  read (multi-crop + rule v1, or live read)  ->  frames
+  photos  ->  read (--reader jomjol | tesseract)  ->  frames
           ->  ring buffer at --at  ->  compute_value  ->  per-frame trace + result
+
+Two readers, default READER from config.py:
+  jomjol    - one crop per box through the dig-cont model; the cache keeps the
+              raw model outputs, the gate (Tor 1) is applied when the frames
+              are built, so --gate-min-conf needs no re-reading
+  tesseract - multi-crop + rule v1 (or the live read with --multi-crop-off)
+Both end up in the same frame format as tick.py writes it.
 
 Photos are given as paths: usually the series directory; files and glob
 patterns (quoted or unquoted) work too. File names must be the UTC
@@ -21,12 +28,14 @@ larger values are allowed for experiments, with a note). Without --expected
 the boundary photo is opened so you can read the meter value from it.
 
 Reading is expensive and cached per photo in <photo dir>/cache/; only photos
-not yet in the cache are read, in parallel. The cache keeps ALL crop variants
-per box (raw reads); the selection rule (today: select_max_conf, rule v1) is
-applied afterwards, when the frames are built, so selection rules can be
-compared without reading again. The cache key covers BOXES, REF_ANCHOR,
-ANCHOR_VERSION, PAD, PSM and the variant settings, so a change there re-reads
-automatically.
+not yet in the cache are read, in parallel. The reader is part of the cache
+key. Tesseract: the cache keeps ALL crop variants per box (raw reads); the
+selection rule (today: select_max_conf, rule v1) is applied afterwards, when
+the frames are built, so selection rules can be compared without reading
+again. Its key covers BOXES, REF_ANCHOR, ANCHOR_VERSION, PAD, PSM and the
+variant settings. jomjol: per box the raw model outputs of one crop; its key
+covers BOXES, REF_ANCHOR, ANCHOR_VERSION, the model files and
+JOMJOL_INPUT_VERSION. A change there re-reads automatically.
 
 Like production, every photo's boxes are moved onto it via its anchor
 (locate_boxes), so a camera that shifted during the series is followed.
@@ -38,7 +47,8 @@ Examples:
   python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 \\
       --at '2026-11-15 22:58' --buffer-size 15 --expected 0536682
   python3 replay_consolidate.py <series dir> --at '2026-11-17 18:15' \\
-      --multi-crop-off --kipp-relative-confidence off --kipp-min-confidence 50
+      --reader tesseract --multi-crop-off --kipp-relative-confidence off \\
+      --gate-min-conf 50
   python3 replay_consolidate.py <series dir> --at last --buffer-size 5000 \\
       --no-open    # read every photo once to fill the cache
 """
@@ -51,13 +61,17 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from boxen import (ANCHOR_VERSION, BOXES, PAD, PSM, REF_ANCHOR, AnchorError,
-                   locate_boxes, read_boxes, read_box_variants, select_max_conf)
-from config import RING_BUFFER_SIZE
-from consolidate import compute_value
+from boxen import (ANCHOR_VERSION, BOXES, JOMJOL_INPUT_VERSION, PAD, PSM, READERS,
+                   REF_ANCHOR, AnchorError, _repo_path, jomjol_infer, jomjol_read,
+                   locate_boxes, ocr_tif, process_box, read_box_variants,
+                   select_max_conf, tesseract_read, TMP)
+from config import (GATE_MIN_CONF, JOMJOL_CLASS11_MODEL, JOMJOL_MODEL, READER,
+                    RING_BUFFER_SIZE)
+from consolidate import _frame_tail_value, compute_value
 
 NAME_FMT = "%Y%m%dT%H%M%SZ"        # photo file name (foto_serie.py), UTC
 FRAME_T_FMT = "%Y-%m-%dT%H:%M:%SZ"  # frame "t" as written by tick.py
@@ -140,13 +154,15 @@ def open_photo(path):
 # ---------------------------------------------------------------------------
 
 def _read_photo(job):
-    """Read one photo -> {box: [[side, cut, char, conf], ...]} (raw variants).
-
-    Multi-crop: all variants from read_box_variants. Live read: one variant
-    ('full', 0), so both modes share one format. Top-level so
-    ProcessPoolExecutor can pickle it.
+    """Read one photo -> raw reads per box, as cached:
+      tesseract: {box: [[side, cut, char, conf], ...]} (raw variants).
+                 Multi-crop: all variants from read_box_variants. Live read:
+                 one variant ('full', 0), so both modes share one format.
+      jomjol:    {box: raw model outputs (boxen.jomjol_infer)}, None per box
+                 when the photo has no anchor.
+    Top-level so ProcessPoolExecutor can pickle it.
     """
-    path, multi, step, steps, anchor = job
+    path, reader, multi, step, steps, anchor = job
     name = os.path.basename(path)
     boxes = BOXES
     if anchor:
@@ -154,23 +170,49 @@ def _read_photo(job):
             boxes, _anchor = locate_boxes(path)
         except AnchorError as e:
             print(f"  {name}: no anchor ({e}) -> read as empty", file=sys.stderr)
+            if reader == "jomjol":
+                return name, {b["name"]: None for b in BOXES}
             return name, {b["name"]: [["full", 0, "", 0]] for b in BOXES}
+    if reader == "jomjol":
+        return name, jomjol_infer(path, boxes)
     if multi:
         variants = {
             b["name"]: [list(v) for v in read_box_variants(path, b, step=step, steps=steps)]
             for b in boxes
         }
     else:
-        variants = {n: [["full", 0, c, k]]
-                    for n, (c, k) in read_boxes(path, boxes=boxes).items()}
+        # Live read (one crop per box), kept as raw (char, conf) so the cache
+        # format stays the same as before the reader switch.
+        variants = {}
+        with tempfile.TemporaryDirectory(dir=TMP) as tmp_dir:
+            for b in boxes:
+                c, k = ocr_tif(process_box(path, b, tmp_dir), b.get("psm", PSM))
+                variants[b["name"]] = [["full", 0, c, k]]
     return name, variants
 
 
-def _cache_path(photo_dir, multi, step, steps, anchor):
+def _file_sha256(path):
+    with open(_repo_path(path), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def _cache_path(photo_dir, reader, multi, step, steps, anchor):
+    """Cache file for this reader and its settings. The Tesseract key is the
+    same as before the reader switch, so existing caches stay valid."""
+    anchor_key = {"version": ANCHOR_VERSION, "ref": REF_ANCHOR} if anchor else None
+    if reader == "jomjol":
+        key = json.dumps(
+            {"reader": "jomjol", "boxes": BOXES, "anchor": anchor_key,
+             "input": JOMJOL_INPUT_VERSION,
+             "models": [_file_sha256(m) for m in (JOMJOL_MODEL, JOMJOL_CLASS11_MODEL) if m]},
+            sort_keys=True,
+        )
+        digest = hashlib.sha256(key.encode()).hexdigest()[:10]
+        return os.path.join(photo_dir, "cache", f"jomjol_{digest}.json")
     key = json.dumps(
         {"boxes": BOXES, "pad": PAD, "psm": PSM,
          "multi": multi, "step": step, "steps": steps,
-         "anchor": {"version": ANCHOR_VERSION, "ref": REF_ANCHOR} if anchor else None},
+         "anchor": anchor_key},
         sort_keys=True,
     )
     digest = hashlib.sha256(key.encode()).hexdigest()[:10]
@@ -186,8 +228,8 @@ def _save_cache(path, cache):
     os.replace(tmp, path)
 
 
-def load_reads(photos, cache_file, multi, step, steps, anchor, jobs):
-    """{photo name: {box: [[side, cut, char, conf], ...]}} for all photos;
+def load_reads(photos, cache_file, reader, multi, step, steps, anchor, jobs):
+    """{photo name: raw reads per box (see _read_photo)} for all photos;
     missing ones are read."""
     cache = {}
     if os.path.exists(cache_file):
@@ -196,9 +238,10 @@ def load_reads(photos, cache_file, multi, step, steps, anchor, jobs):
 
     missing = [p for p in photos if os.path.basename(p) not in cache]
     if missing:
+        how = reader if reader == "jomjol" else ("multi-crop" if multi else "live read")
         print(f"Reading {len(missing)} photos with {jobs} processes "
-              f"({'multi-crop' if multi else 'live read'}) ...", file=sys.stderr)
-        job_list = [(p, multi, step, steps, anchor) for p in missing]
+              f"({how}) ...", file=sys.stderr)
+        job_list = [(p, reader, multi, step, steps, anchor) for p in missing]
         with ProcessPoolExecutor(max_workers=jobs) as ex:
             for n, (name, reads) in enumerate(ex.map(_read_photo, job_list), 1):
                 cache[name] = reads
@@ -209,19 +252,33 @@ def load_reads(photos, cache_file, multi, step, steps, anchor, jobs):
     return cache
 
 
-def select_reads(cache, names, select=select_max_conf):
-    """Apply the selection rule: {name: {box: [char, conf]}} from raw variants."""
-    return {n: {box: list(select(variants)) for box, variants in cache[n].items()}
+_PSM = {b["name"]: b.get("psm", PSM) for b in BOXES}
+
+
+def select_reads(cache, names, reader, gate_min_conf=None, select=select_max_conf):
+    """Cached raw reads -> {name: {box: {"value", "conf", "raw"}}}, the read
+    format of boxen.read_boxes.
+      tesseract: apply the selection rule to the variants, then tesseract_read
+      jomjol:    jomjol_read with gate_min_conf (None = GATE_MIN_CONF["jomjol"])
+    """
+    if reader == "jomjol":
+        empty = {"value": None, "conf": 0, "raw": {}}
+        return {n: {box: jomjol_read(raw, gate_min_conf) if raw else dict(empty)
+                    for box, raw in cache[n].items()}
+                for n in names}
+    return {n: {box: tesseract_read(*select(variants), _PSM.get(box, PSM))
+                for box, variants in cache[n].items()}
             for n in names}
 
 
-def to_frames(photos, reads):
-    """Photos (time-ordered) + selected reads -> frames in the format of tick.py."""
+def to_frames(photos, reads, reader):
+    """Photos (time-ordered) + reads -> frames in the format of tick.py."""
     frames = []
     for p in photos:
         name = os.path.basename(p)
         ts = datetime.strptime(os.path.splitext(name)[0], NAME_FMT)
-        frames.append({"t": ts.strftime(FRAME_T_FMT), "reads": reads[name]})
+        frames.append({"t": ts.strftime(FRAME_T_FMT), "reader": reader,
+                       "reads": reads[name]})
     return frames
 
 
@@ -259,10 +316,18 @@ def frame_marks(result, n_frames):
     return marks
 
 
-def tail_read(reads, tail_names):
-    """Tail value this frame read, e.g. '82'; '--' if a tail digit is empty."""
-    chars = [reads.get(n, ["", 0])[0] for n in tail_names]
-    return "".join(chars) if all(c.isdigit() for c in chars) else "-" * len(tail_names)
+def tail_read(frame, tail_names):
+    """Tail value in Wh this frame read, e.g. '8240'; '-' if a tail box is
+    not recognized."""
+    wh, _conf = _frame_tail_value(frame, tail_names)
+    return "-" if wh is None else str(wh)
+
+
+def read_text(read):
+    """One box read for the table, e.g. '7.31( 96)'; '   ?( 12)' if not recognized.
+    Two decimals, so 9.99 doesn't show as 10.0."""
+    v = "   ?" if read["value"] is None else f"{read['value']:4.2f}"
+    return f"{v}({read['conf']:>3})"
 
 
 def _kipp_text(e, names):
@@ -298,8 +363,10 @@ def main():
                    help="meter reading on the last photo, 7 digits, e.g. 0536682; "
                         "without it the last photo is opened")
     p.add_argument("--no-open", action="store_true", help="never open the last photo")
+    p.add_argument("--reader", choices=READERS, default=READER,
+                   help=f"how the digits are read (default: config.py, {READER})")
     p.add_argument("--multi-crop-off", action="store_true",
-                   help="live read (one crop per box) instead of multi-crop + rule v1")
+                   help="tesseract: live read (one crop per box) instead of multi-crop + rule v1")
     p.add_argument("--crop-step-px", type=int, default=10,
                    help="multi-crop: px trimmed more per variant (default 10)")
     p.add_argument("--crop-variants", type=int, default=10,
@@ -311,8 +378,10 @@ def main():
     p.add_argument("--kipp-relative-confidence", choices=["off", "on", "both"], default="both",
                    help="contradicting reads must be at least as sure as what a kipp "
                         "discards; 'both' runs and compares both rules (default: both)")
-    p.add_argument("--kipp-min-confidence", type=int, default=None,
-                   help="gate 1: minimum confidence for a read to count (default: config.py)")
+    p.add_argument("--gate-min-conf", "--kipp-min-confidence", type=int, default=None,
+                   dest="gate_min_conf",
+                   help="gate 1: minimum confidence for a read to count "
+                        "(default: GATE_MIN_CONF[reader] from config.py)")
     p.add_argument("--kipp-after", type=int, default=None,
                    help="number of agreeing contradicting reads needed to kipp (default: config.py)")
     p.add_argument("--max-power-w", type=int, default=None,
@@ -348,13 +417,14 @@ def main():
 
     multi = not a.multi_crop_off
     anchor = not a.no_anchor_calculation
-    cache_file = _cache_path(dirs.pop(), multi, a.crop_step_px, a.crop_variants, anchor)
-    cache = load_reads(photos, cache_file, multi, a.crop_step_px, a.crop_variants,
-                       anchor, a.jobs)
-    reads = select_reads(cache, names)
-    frames = to_frames(photos, reads)
+    cache_file = _cache_path(dirs.pop(), a.reader, multi, a.crop_step_px,
+                             a.crop_variants, anchor)
+    cache = load_reads(photos, cache_file, a.reader, multi, a.crop_step_px,
+                       a.crop_variants, anchor, a.jobs)
+    reads = select_reads(cache, names, a.reader, a.gate_min_conf)
+    frames = to_frames(photos, reads, a.reader)
 
-    overrides = {k: v for k, v in (("kipp_min_confidence", a.kipp_min_confidence),
+    overrides = {k: v for k, v in (("gate_min_conf", a.gate_min_conf),
                                    ("kipp_after", a.kipp_after),
                                    ("max_power_w", a.max_power_w)) if v is not None}
     variants = {"off": [False], "on": [True], "both": [False, True]}[a.kipp_relative_confidence]
@@ -371,18 +441,22 @@ def main():
     if a.buffer_size > RING_BUFFER_SIZE:
         print(f"note: --buffer-size {a.buffer_size} > RING_BUFFER_SIZE {RING_BUFFER_SIZE}, "
               f"not like production")
+    how = "jomjol" if a.reader == "jomjol" else (
+        "tesseract, " + ("multi-crop" if multi else "live read"))
+    gate = GATE_MIN_CONF[a.reader] if a.gate_min_conf is None else a.gate_min_conf
     print(f"{len(frames)} frames, {_local(names[0])} ... {_local(names[-1])} local time  "
-          f"({'multi-crop' if multi else 'live read'}, "
-          f"{'boxes via anchor' if anchor else 'BOXES unmoved'})")
-    # One column per rule: tail value this frame read + its final marker.
-    col_w = {h: max(len(results[h].tail_names), 2) + 2 for h in variants}
+          f"({how}, {'boxes via anchor' if anchor else 'BOXES unmoved'}, "
+          f"gate {gate})")
+    # One column per rule: tail value (Wh) this frame read + its final marker.
+    col_w = {h: len(str(10 ** (len(results[h].tail_names) + 2))) + 2 for h in variants}
     head = "  ".join(f"{label[h]:<{col_w[h]}}" for h in variants)
     print(f"{'photo (UTC)':<21} {'local':<8}  "
-          + " ".join(f"{n:<5}" for n in reads[names[0]]) + f"  {head}")
+          + " ".join(f"{n:<9}" for n in reads[names[0]]) + f"  {head}")
     for i, name in enumerate(names):
-        row = " ".join(f"{c or '?'}({k:>2})" for c, k in reads[name].values())
+        row = " ".join(read_text(r) for r in reads[name].values())
         cols = "  ".join(
-            f"{tail_read(reads[name], results[h].tail_names):>{col_w[h] - 2}} {marks[h][i][0]}"
+            f"{tail_read(frames[i], results[h].tail_names):>{col_w[h] - 2}} "
+            f"{marks[h][i][0]}"
             for h in variants)
         notes = []
         for h in variants:
@@ -396,13 +470,15 @@ def main():
     print(f"\nLast photo (boundary frame): {last}")
     all_ok = True
     for h, r in results.items():
+        # 7 meter digits (to 100 Wh, rounded down) to compare with --expected
         value = f"{r.wh // 100:07d}" if r.wh is not None else None
         verdict = ""
         if a.expected:
             ok = value == a.expected
             all_ok &= ok
             verdict = f"{'✓' if ok else '✗'} (expected {a.expected})"
-        print(f"rel. conf {label[h]:<3}: {value or '-'} {verdict}"
+        wh = f" ({r.wh} Wh)" if r.wh is not None else ""
+        print(f"rel. conf {label[h]:<3}: {value or '-'}{wh} {verdict}"
               f"  note={r.note}  reason={r.reason}  tail={r.tail_names}")
 
     if not a.expected and not a.no_open:
