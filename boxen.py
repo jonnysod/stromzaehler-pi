@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """
-Single source of truth for box calibration and digit OCR.
+Single source of truth for box calibration and digit reading.
+
+Two readers, switched by READER in config.py:
+  jomjol    - CNN digit model from AI-on-the-edge (continuous value per roll)
+  tesseract - OCR, one whole digit per box
+Both return the same format per box (see read_boxes), so consolidate does
+not need to know which reader produced a frame.
 
 Exports:
   BOXES         - calibrated box definitions (7 digits)
@@ -17,7 +23,11 @@ Exports:
   box_corners() - the 4 photo corners of a (rotated) box, as crop_box reads it
   process_box() - crop + level + pad + negate -> OCR-ready TIFF (shared)
   ocr_tif()     - Tesseract on a TIFF -> (char, confidence)  (shared)
-  read_boxes()  - photo -> {boxname: (char, confidence)}
+  read_boxes()  - photo -> {boxname: {"value", "conf", "raw"}}, reader per config
+  tesseract_read() - (char, conf, psm) -> read in the common format
+  jomjol_infer()   - photo + boxes -> raw model outputs per box
+  jomjol_decode()  - 10 dig-cont outputs -> (value, conf)
+  jomjol_read()    - raw outputs -> read in the common format
   read_box_variants() - multi-crop: one box trimmed from top/bottom in steps
                         -> [(side, cut, char, confidence), ...]
   select_max_conf()   - variants -> (char, confidence), rule v1
@@ -29,6 +39,10 @@ import subprocess
 import tempfile
 
 import numpy as np
+
+from config import GATE_MIN_CONF, JOMJOL_CLASS11_MODEL, JOMJOL_MODEL, READER
+
+READERS = ("jomjol", "tesseract")
 
 # ---------------------------------------------------------------------------
 # Box calibration (single edit point)
@@ -92,6 +106,26 @@ PSM = "8"
 # Canonical crop + rotate
 # ---------------------------------------------------------------------------
 
+def _crop_ops(b):
+    """ImageMagick operators that turn the photo into box b (see crop_box)."""
+    rot = b.get("rot", 0)
+    if not rot:
+        return ["-crop", f"{b['w']}x{b['h']}+{b['x']}+{b['y']}", "+repage"]
+
+    # SRT with an explicit center keeps the photo's coordinate frame, so the
+    # viewport is simply the box. Center x + w//2 (not w/2) matches the
+    # earlier crop-square-then-rotate version pixel for pixel.
+    cx, cy = b["x"] + b["w"] // 2, b["y"] + b["h"] // 2
+    return [
+        "-virtual-pixel", "black",
+        "-set", "option:distort:viewport",
+        f"{b['w']}x{b['h']}+{b['x']}+{b['y']}",
+        # SRT positive = CW -> negate for CCW
+        "-distort", "SRT", f"{cx},{cy} 1 {-rot}",
+        "+repage",
+    ]
+
+
 def crop_box(src, b, out):
     """Crop box b from src into out.
 
@@ -100,32 +134,7 @@ def crop_box(src, b, out):
     could reach past the photo edge. Pixels outside the photo come out black.
     Positive rot = CCW.
     """
-    rot = b.get("rot", 0)
-    if not rot:
-        subprocess.run(
-            [MAGICK, src, "-crop", f"{b['w']}x{b['h']}+{b['x']}+{b['y']}",
-             "+repage", out],
-            check=True,
-        )
-        return
-
-    # SRT with an explicit center keeps the photo's coordinate frame, so the
-    # viewport is simply the box. Center x + w//2 (not w/2) matches the
-    # earlier crop-square-then-rotate version pixel for pixel.
-    cx, cy = b["x"] + b["w"] // 2, b["y"] + b["h"] // 2
-    subprocess.run(
-        [
-            MAGICK, src,
-            "-virtual-pixel", "black",
-            "-set", "option:distort:viewport",
-            f"{b['w']}x{b['h']}+{b['x']}+{b['y']}",
-            # SRT positive = CW -> negate for CCW
-            "-distort", "SRT", f"{cx},{cy} 1 {-rot}",
-            "+repage",
-            out,
-        ],
-        check=True,
-    )
+    subprocess.run([MAGICK, src, *_crop_ops(b), out], check=True)
 
 
 # ---------------------------------------------------------------------------
@@ -483,39 +492,198 @@ def ocr_tif(tif_path, psm=PSM):
     return best_char, best_conf
 
 
-def read_boxes(foto_path, debug_label=None, debug_dir=None, boxes=None):
-    """Read all 7 boxes from the photo.
+def read_boxes(foto_path, debug_label=None, debug_dir=None, boxes=None, reader=None):
+    """Read all 7 boxes from the photo with the configured reader.
 
     Params:
       foto_path   - path to the full original photo (JPG)
       boxes       - boxes to read; None = locate_boxes(foto_path), i.e.
                     BOXES moved onto this photo (raises AnchorError if the
                     meter can't be located). Pass BOXES to read them unmoved.
+      reader      - "jomjol" | "tesseract"; None = READER from config.py
       debug_label - basic-format timestamp prefix, e.g. '20260625T143001Z'.
-                    With debug_dir set, the leveled TIFF (exactly what
-                    Tesseract saw) is copied to
-                    {debug_dir}/{debug_label}_{boxname}.tif.
-      debug_dir   - target dir for debug TIFFs; must exist.
+                    With debug_dir set, what the reader saw is copied to
+                    {debug_dir}/{debug_label}_{boxname}.tif (Tesseract: the
+                    leveled TIFF) or .pgm (jomjol: the 20 x 32 model input).
+      debug_dir   - target dir for debug files; must exist.
 
-    Returns:
-      {boxname: (char, confidence)}
-        char : "0".."9" or "" (empty is a valid state)
-        conf : 0..100; 0 when empty
+    Returns, per box name, the same format for both readers:
+      {"value": 7.3,  "conf": 96, "raw": {...}}   jomjol: continuous value
+      {"value": 7.0,  "conf": 85, "raw": {...}}   tesseract: digit "7"
+      {"value": None, "conf": 0,  "raw": {...}}   not recognized
+    value is in 0 <= value < 10. raw holds reader-specific extras for
+    diagnosis; consolidate never looks at it.
 
     Temp files are always cleaned up. Debug copies stay (retention via
     systemd-tmpfiles, not in code).
     """
+    reader = READER if reader is None else reader
+    if reader not in READERS:
+        raise ValueError(f"unknown reader {reader!r}, expected one of {READERS}")
     if boxes is None:
         boxes, _anchor = locate_boxes(foto_path)
+    debug_dir = debug_dir if debug_label else None
+    if reader == "jomjol":
+        return _read_jomjol(foto_path, boxes, debug_label, debug_dir)
+    return _read_tesseract(foto_path, boxes, debug_label, debug_dir)
+
+
+# ---------------------------------------------------------------------------
+# Reader: Tesseract
+# ---------------------------------------------------------------------------
+
+def tesseract_read(char, conf, psm):
+    """Tesseract result (char, conf) -> read in the common format.
+
+    value = float(digit); an empty read is value None, conf 0. Shared with
+    replay_consolidate.py, which converts cached reads the same way.
+    """
+    if not char or not char.isdigit():
+        return {"value": None, "conf": 0, "raw": {"char": char or "", "psm": str(psm)}}
+    return {"value": float(char), "conf": int(conf), "raw": {"char": char, "psm": str(psm)}}
+
+
+def _read_tesseract(foto_path, boxes, debug_label, debug_dir):
     results = {}
     with tempfile.TemporaryDirectory(dir=TMP) as tmp_dir:
         for box in boxes:
             tif_path = process_box(foto_path, box, tmp_dir)
-            results[box["name"]] = ocr_tif(tif_path, box.get("psm", PSM))
-            if debug_label and debug_dir:
+            psm = box.get("psm", PSM)
+            results[box["name"]] = tesseract_read(*ocr_tif(tif_path, psm), psm)
+            if debug_dir:
                 dst = os.path.join(debug_dir, f"{debug_label}_{box['name']}.tif")
                 shutil.copy2(tif_path, dst)
     return results
+
+
+# ---------------------------------------------------------------------------
+# Reader: jomjol (AI-on-the-edge digit models, see models/README.md)
+# ---------------------------------------------------------------------------
+# The box is cropped exactly like for Tesseract (crop_box: anchor, rotation),
+# then turned gray, scaled to the model input and copied to 3 channels.
+# No level, no padding, no multi-crop: the model was trained on plain crops
+# of the digit window.
+
+JOMJOL_W, JOMJOL_H = 20, 32   # model input, width x height
+
+# Bump when the preprocessing changes (cache keys in replay_consolidate.py).
+JOMJOL_INPUT_VERSION = 1
+
+_interpreters = {}   # model path -> Interpreter, loaded once per process
+
+
+def _repo_path(path):
+    """Model paths in config.py are relative to the repo, not to the cwd
+    (cron starts in $HOME)."""
+    if os.path.isabs(path):
+        return path
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+
+
+def _interpreter(model_path):
+    """TFLite interpreter for model_path, loaded once per process.
+
+    ai-edge-litert is imported here, not at the top, so the Tesseract path
+    and the calibration tools run without it.
+    """
+    path = _repo_path(model_path)
+    if path not in _interpreters:
+        from ai_edge_litert.interpreter import Interpreter
+        interp = Interpreter(model_path=path)
+        interp.allocate_tensors()
+        _interpreters[path] = interp
+    return _interpreters[path]
+
+
+def _run_model(interp, img):
+    """One box image (H x W, uint8 gray) -> list of output probabilities."""
+    inp = interp.get_input_details()[0]
+    x = np.repeat(img[:, :, None], 3, axis=2).astype(np.float32)[None]
+    interp.set_tensor(inp["index"], x)
+    interp.invoke()
+    return interp.get_tensor(interp.get_output_details()[0]["index"])[0].tolist()
+
+
+def jomjol_inputs(foto_path, boxes):
+    """Photo -> model input per box: array (len(boxes), JOMJOL_H, JOMJOL_W),
+    uint8 gray. One ImageMagick call for all boxes: the photo is decoded
+    once, each box cropped like crop_box and scaled to the model size."""
+    args = [MAGICK, foto_path, "-colorspace", "Gray", "-write", "mpr:photo", "+delete"]
+    for b in boxes:
+        args += ["(", "mpr:photo", *_crop_ops(b),
+                 "-resize", f"{JOMJOL_W}x{JOMJOL_H}!", ")"]
+    args += ["-append", "-depth", "8", "gray:-"]
+    data = subprocess.run(args, capture_output=True, check=True).stdout
+    n = len(boxes)
+    if len(data) != n * JOMJOL_H * JOMJOL_W:
+        raise RuntimeError(f"unexpected ImageMagick output: {len(data)} bytes for {n} boxes")
+    return np.frombuffer(data, np.uint8).reshape(n, JOMJOL_H, JOMJOL_W)
+
+
+def jomjol_infer(foto_path, boxes):
+    """Photo -> raw model outputs per box, independent of any gate:
+      {boxname: {"p": [10 dig-cont outputs],
+                 "c11": "0".."9" | "N", "p11": float}}   (class11 optional)
+    This is what replay_consolidate.py caches; jomjol_read turns it into a read.
+    """
+    cont = _interpreter(JOMJOL_MODEL)
+    c11 = _interpreter(JOMJOL_CLASS11_MODEL) if JOMJOL_CLASS11_MODEL else None
+    out = {}
+    for b, img in zip(boxes, jomjol_inputs(foto_path, boxes)):
+        raw = {"p": [round(v, 6) for v in _run_model(cont, img)]}
+        if c11 is not None:
+            p11 = _run_model(c11, img)
+            k = int(np.argmax(p11))
+            raw["c11"] = str(k) if k < 10 else "N"
+            raw["p11"] = round(p11[k], 6)
+        out[b["name"]] = raw
+    return out
+
+
+def jomjol_decode(p, min_conf):
+    """10 dig-cont outputs -> (value, conf).
+
+    After AI-on-the-edge ClassFlowCNNGeneral.cpp, case DoubleHyprid10
+    (https://github.com/jomjol/AI-on-the-edge-device, code/components/
+    jomjol_flowcontroll/ClassFlowCNNGeneral.cpp):
+      n = index of the highest output; of its neighbours n+1 and n-1
+      (cyclic) the larger one says where the roll is heading.
+      neighbour above larger: value = n + p(n+1) / (p(n+1) + p(n))
+      otherwise:              value = n - p(n-1) / (p(n-1) + p(n))
+      then mod 10.  fit = p(n) + p(neighbour), conf = round(100 * fit).
+    conf < min_conf -> value None (not recognized).
+    """
+    n = int(np.argmax(p))
+    up, down = p[(n + 1) % 10], p[(n - 1) % 10]
+    if p[n] <= 0:
+        return None, 0
+    if up > down:
+        value, fit = n + up / (up + p[n]), p[n] + up
+    else:
+        value, fit = n - down / (down + p[n]), p[n] + down
+    conf = int(round(fit * 100))
+    if conf < min_conf:
+        return None, conf
+    # Round first, then mod: 9.99999 must become 0.0, not 10.0.
+    return round(value, 4) % 10.0, conf
+
+
+def jomjol_read(raw, min_conf=None):
+    """Raw outputs of one box (jomjol_infer) -> read in the common format.
+    min_conf: gate; None = GATE_MIN_CONF["jomjol"]."""
+    min_conf = GATE_MIN_CONF["jomjol"] if min_conf is None else min_conf
+    value, conf = jomjol_decode(raw["p"], min_conf)
+    return {"value": value, "conf": conf, "raw": raw}
+
+
+def _read_jomjol(foto_path, boxes, debug_label, debug_dir):
+    raws = jomjol_infer(foto_path, boxes)
+    if debug_dir:
+        for b, img in zip(boxes, jomjol_inputs(foto_path, boxes)):
+            dst = os.path.join(debug_dir, f"{debug_label}_{b['name']}.pgm")
+            with open(dst, "wb") as f:
+                f.write(f"P5 {JOMJOL_W} {JOMJOL_H} 255\n".encode() + img.tobytes())
+    return {name: jomjol_read(raw) for name, raw in raws.items()}
 
 
 # ---------------------------------------------------------------------------

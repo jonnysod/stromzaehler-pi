@@ -40,13 +40,29 @@ DEBUG_BOX_CROPS = False
 DEBUG_BOX_CROPS_DIR = "/home/jonny/stromzaehler-daten/debug_crops"
 
 # ---------------------------------------------------------------------------
-# Kipp-Regel (Anker-Revision im Tail-Entrollen, siehe plan-consolidate-ergaenzung.md)
+# Reader: womit die Ziffern gelesen werden
 # ---------------------------------------------------------------------------
 
-# "Gut erkannt": ein Read zählt für die Treppe nur ab dieser Tesseract-Konfidenz.
-# Bewusst niedrig - korrekte Z-Reads haben bei Unschärfe oft conf ~5, Fehlreads
-# dagegen oft conf 0. An echten Daten nachtunen.
-KIPP_MIN_CONFIDENCE = 5
+# "jomjol": CNN-Modell von AI-on-the-edge (stufenloser Wert pro Rolle)
+# "tesseract": OCR wie bisher (ganze Ziffer pro Box)
+READER = "jomjol"
+
+# jomjol-Modelle, relativ zum Repo-Verzeichnis (oder absolut).
+# dig-cont liefert den Wert, class11 nur einen Rohwert für Vergleiche
+# (None = class11 nicht laufen lassen).
+JOMJOL_MODEL = "models/dig-cont_0900_s3_q.tflite"
+JOMJOL_CLASS11_MODEL = "models/dig-class11_1910_s2_q.tflite"
+
+# Tor 1 "erkannt", pro Reader, weil die Konfidenzen nicht vergleichbar sind:
+#   tesseract: Tesseract-Konfidenz. Bewusst niedrig - korrekte Reads haben bei
+#              Unschärfe oft conf ~5, Fehlreads oft 0.
+#   jomjol   : round(100 * (p(n) + p(Nachbar))), siehe boxen.jomjol_decode.
+# Ein Read zählt für die Treppe nur ab dieser Konfidenz. An echten Daten nachtunen.
+GATE_MIN_CONF = {"tesseract": 5, "jomjol": 50}
+
+# ---------------------------------------------------------------------------
+# Kipp-Regel (Anker-Revision im Tail-Entrollen, siehe plan-consolidate-ergaenzung.md)
+# ---------------------------------------------------------------------------
 
 # Nach so vielen untereinander monotonen Widerspruchs-Frames (seit der letzten
 # ausreichend sicheren Bestätigung der Historie) wird der Anker gekippt.
@@ -57,9 +73,10 @@ KIPP_AFTER = 3
 # Im Zufallstest schadete das; an echten Daten mit replay.py vergleichen.
 KIPP_RELATIVE_CONFIDENCE = False
 
-# Angenommene maximale Hauslast in Watt - bestimmt das Schritt-Limit pro Frame
-# (ceil(MAX_POWER_W * elapsed_min / 6000), 1-Minuten-Floor gegen NTP-Rückwärtssprünge).
-# Anheben bei Wallbox/Wärmepumpe.
+# Angenommene maximale Hauslast in Watt. Bestimmt das Schritt-Limit pro Frame
+# (ceil(MAX_POWER_W * elapsed_min / 60) Wh, 1-Minuten-Floor gegen
+# NTP-Rückwärtssprünge) und die Plausibilität zwischen zwei Entries
+# (MAX_POWER_W * elapsed_min / 60 Wh). Anheben bei Wallbox/Wärmepumpe.
 MAX_POWER_W = 10000
 
 # ---------------------------------------------------------------------------
@@ -72,8 +89,8 @@ MAX_POWER_W = 10000
 INITIAL_VALUE = 0
 INITIAL_VALUE_TIMESTAMP = "2026-01-01T00:00:00Z"
 
-# Maximal plausibler Anstieg in Wh pro vollen 15 Minuten (proportional skaliert)
-# 5 kWh = 5000 Wh pro Viertelstunde (großzügig für kurze Ausreißer)
+# Nur noch für den Altpfad capture.py. consolidate.py leitet die Plausibilität
+# aus MAX_POWER_W ab.
 MAX_PLAUSIBLE_INCREASE_PER_15_MIN = 5000
 
 # Wie viele Tage rückwirkend nach der letzten plausiblen Messung gesucht wird.
