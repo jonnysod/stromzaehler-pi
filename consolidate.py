@@ -26,6 +26,13 @@ Implementiert den korrigierten Algorithmus aus plan-consolidate-ergaenzung.md
     spannt über zwei Fenster, sodass ein Grenz-Spike im nächsten Lauf durch
     inzwischen vorliegende Folgeframes korrigiert werden kann.
 
+Alles rechnet durchgehend in Wh und ist unabhängig vom Reader: jede Box
+liefert {"value": float | None, "conf": int}. Der Tail ist eine Wh-Zahl inkl.
+Z (Z × 100, auf 10 Wh gerundet), Periode 1000 × 10^(d-Stellen im Tail). Die
+ganze Ziffer einer d-Stelle: den Überhang von Z über die 9 abziehen, solange
+ein Übertrag läuft, dann runden (_frame_digits). Für Tesseract (ganze
+Zahlen) ist das reines Runden.
+
 Aufruf via cron:
   0,15,30,45 * * * *  /usr/bin/python3 /home/jonny/stromzaehler-pi/consolidate.py
 """
@@ -47,14 +54,14 @@ from config import (
     DATA_REPO_DIR,
     RING_BUFFER_PATH,
     CONSOLIDATE_LOOKBACK,
-    KIPP_MIN_CONFIDENCE,
+    GATE_MIN_CONF,
     KIPP_AFTER,
     KIPP_RELATIVE_CONFIDENCE,
     MAX_POWER_W,
     KEEP_PHOTO_PATH,
     INITIAL_VALUE,
     INITIAL_VALUE_TIMESTAMP,
-    MAX_PLAUSIBLE_INCREASE_PER_15_MIN,
+    READER,
     SEARCH_DAYS_FOR_PLAUSIBLE_DATA,
 )
 
@@ -82,6 +89,104 @@ BOX_NAMES = ["d1", "d2", "d3", "d4", "d5", "d6", "Z"]
 # Reihenfolge, in der der Tail nach links erweitert wird, falls der Carry
 # über eine zweistellige [d6,Z]-Trajektorie hinausläuft (Kaskaden-Fall).
 TAIL_WIDEN_ORDER = ["d5", "d4", "d3", "d2", "d1"]
+
+# Stellenwert der d-Stellen in Wh (d6 = ganze kWh). Z hat keinen festen
+# Stellenwert, sondern geht als Wh-Zahl ein (_z_wh).
+PLACE_WH = {"d1": 10 ** 8, "d2": 10 ** 7, "d3": 10 ** 6,
+            "d4": 10 ** 5, "d5": 10 ** 4, "d6": 10 ** 3}
+
+
+# ---------------------------------------------------------------------------
+# Lesungen -> Ziffern / Wh
+# ---------------------------------------------------------------------------
+
+def _read(frame: dict, name: str) -> tuple:
+    """(value, conf) einer Box im Frame; (None, 0) wenn sie fehlt."""
+    r = frame["reads"].get(name) or {}
+    return r.get("value"), r.get("conf", 0)
+
+
+def _round_half_up(x: float) -> int:
+    """Kaufmännisch runden (Pythons round() rundet 6.5 auf 6)."""
+    return math.floor(x + 0.5)
+
+
+def _z_wh(value: float) -> int:
+    """Z-Wert -> Wh, auf 10 Wh gerundet, Bereich 0 ... 1000.
+    Kein mod: Z = 9,97 ergibt 1000 Wh. Zusammen mit d6 aus _frame_digits
+    (d6 = 6,97 -> round(6,97 - 0,97) = 6) ergibt das den richtigen Tail-Wert
+    6000 + 1000 = 7000."""
+    return _round_half_up(value * 10) * 10
+
+
+def _tail_period(tail_names: list) -> int:
+    """Periode des Tails in Wh: 1000 × 10^(Anzahl d-Stellen), also
+    10 000 Wh für [d6, Z]."""
+    return 10 ** (len(tail_names) + 2)
+
+
+def _frame_digits(frame: dict) -> dict:
+    """
+    Ganze Ziffern d1..d6 eines Frames.
+
+    Mechanik des Rollenzählwerks: Eine Rolle dreht nur, während die Rolle
+    rechts daneben von ihrer 9 auf die 0 dreht, und dann im Gleichschritt
+    mit ihr. Ein Übertrag läuft deshalb immer von Z aus: d6 dreht, während
+    Z von 9 auf 0 geht; d5 nur, wenn zusätzlich d6 auf der 9 steht, usw.
+    Alle Rollen, die gerade mitdrehen, stehen um denselben Betrag über ihrer
+    ganzen Ziffer: um den Überhang von Z über die 9.
+
+    Regel:
+      überhang = Z - 9, wenn Z > 9, sonst 0
+      für d6, d5, ..., d1:
+          ziffer = round(wert - überhang) mod 10
+          ist die Ziffer nicht 9, endet der Übertrag: überhang = 0
+          für alle Stellen weiter links (sie stehen)
+
+    Den Überhang abziehen und dann runden verträgt ±0,5 Lesefehler pro Rolle.
+
+    Beispiele:
+      Z = 9,05, d6 = 9,98 (steht eigentlich bei 0,05), d5 = 8,0039:
+        d6 = round(9,98 - 0,05) = 10 -> 0. Nicht 9, also endet der Übertrag:
+        d5 = round(8,0039) = 8. Abrunden statt Überhang abziehen ergäbe d6 = 9.
+      Kaskade 0536699 -> 0536700, Z = 9,77, d6 = 9,86, d5 = 6,64:
+        d6 = round(9,86 - 0,77) = 9, Übertrag läuft weiter;
+        d5 = round(6,64 - 0,77) = 6, endet; d4 und weiter links werden gerundet.
+
+    Die 9 ist die Ziffer, von der aus eine Rolle die nächste mitnimmt, kein
+    Schwellwert. An serie-20261115 gemessen (Median von d6 über seiner ganzen
+    Ziffer, je nach Z): d6 bleibt bis Z ≈ 9,1 stehen, holt bis Z ≈ 9,4 auf
+    und läuft dann im Gleichschritt mit Z. Die Abweichung (≤ 0,1) liegt weit
+    innerhalb der ±0,5, die das Runden verträgt.
+
+    Nicht erkannte Stelle (value None): Ziffer None, und links davon wird
+    ohne Überhang gerundet (angenommen: der Übertrag endet hier). Für den
+    Tail ist das folgenlos, Tor 1 verwirft solche Frames ohnehin.
+    Tesseract liefert ganze Zahlen und Z <= 9: der Überhang ist immer 0,
+    die Regel ist dann reines Runden.
+
+    Rückgabe: {name: (ziffer | None, conf)} für d1..d6.
+    """
+    digits = {}
+    z, _ = _read(frame, "Z")
+    overhang = z - 9 if z is not None and z > 9 else 0.0
+    for name in reversed(BOX_NAMES[:-1]):           # d6, d5, ..., d1
+        value, conf = _read(frame, name)
+        if value is None:
+            digits[name] = (None, conf)
+            overhang = 0.0
+            continue
+        digit = _round_half_up(value - overhang) % 10
+        digits[name] = (digit, conf)
+        if digit != 9:
+            overhang = 0.0                          # Übertrag endet hier
+    return digits
+
+
+def _frame_digit(frame: dict, name: str) -> tuple:
+    """(ganze Ziffer, conf) einer d-Stelle in diesem Frame; (None, conf),
+    wenn die Box nicht erkannt ist. Siehe _frame_digits."""
+    return _frame_digits(frame)[name]
 
 
 # ---------------------------------------------------------------------------
@@ -127,24 +232,25 @@ def _load_frames() -> list:
 
 def _weighted_vote(readings: list) -> tuple:
     """
-    readings: Liste von (zeichen, konfidenz). Leere Zeichen werden ignoriert.
-    Gibt (gewinner_zeichen, gesamtgewicht) zurück, ("", 0) falls nichts Gültiges da ist.
+    readings: Liste von (ziffer, konfidenz). None-Ziffern werden ignoriert.
+    Gibt (gewinner_ziffer, gesamtgewicht) zurück, (None, 0) falls nichts Gültiges da ist.
     """
     weights = {}
-    for char, conf in readings:
-        if char:
-            weights[char] = weights.get(char, 0) + max(conf, 1)
+    for digit, conf in readings:
+        if digit is not None:
+            weights[digit] = weights.get(digit, 0) + max(conf, 1)
     if not weights:
-        return "", 0
-    winner = max(weights, key=lambda c: weights[c])
+        return None, 0
+    winner = max(weights, key=lambda d: weights[d])
     return winner, weights[winner]
 
 
 def _vote_block(frames: list, block_names: list) -> dict:
-    """Für jede Block-Stelle konfidenzgewichtete Mehrheit über alle Frames."""
+    """Für jede Block-Stelle konfidenzgewichtete Mehrheit über alle Frames,
+    über die ganzen Ziffern aus _frame_digits."""
     result = {}
     for name in block_names:
-        readings = [frame["reads"].get(name, ("", 0)) for frame in frames]
+        readings = [_frame_digit(frame, name) for frame in frames]
         winner, _ = _weighted_vote(readings)
         result[name] = winner
     return result
@@ -154,16 +260,15 @@ def _vote_block(frames: list, block_names: list) -> dict:
 # Schritt-Limit (Abschnitt 3): Magnitude-Bound aus MAX_POWER_W, nicht Ordnung
 # ---------------------------------------------------------------------------
 
-def _digit_step_limit(elapsed_min: float, max_power_w: int) -> int:
+def _step_limit_wh(elapsed_min: float, max_power_w: int) -> int:
     """
-    ceil(MAX_POWER_W * elapsed_min / 6000), mit 1-Minuten-Floor.
-    Herleitung: 10000 W / 60 = 167 Wh/min, / 100 Wh pro Z-Schritt ≈ 1,67
-    -> aufgerundet 2 Z-Schritte/min bei MAX_POWER_W=10000 (6000 = 60*100).
+    Größter erlaubter Schritt in Wh: ceil(MAX_POWER_W * elapsed_min / 60),
+    mit 1-Minuten-Floor (10000 W -> 167 Wh pro Minute).
     Der Floor ist der Guard gegen Δt<=0 bei NTP-Rückwärtssprüngen - die
     Reihenfolge bleibt davon unberührt, nur wie weit ein Schritt springen darf.
     """
     elapsed_min = max(elapsed_min, 1)
-    return max(1, math.ceil(max_power_w * elapsed_min / 6000))
+    return max(1, math.ceil(max_power_w * elapsed_min / 60))
 
 
 # ---------------------------------------------------------------------------
@@ -172,18 +277,25 @@ def _digit_step_limit(elapsed_min: float, max_power_w: int) -> int:
 
 def _frame_tail_value(frame: dict, tail_names: list):
     """
-    Setzt die Tail-Stellen eines Frames zu einer Zahl zusammen.
-    Gibt (wert, min_konfidenz) zurück, oder (None, None) wenn irgendeine
-    Tail-Stelle in diesem Frame leer oder nicht-numerisch ist (Tor 1).
+    Tail eines Frames als Wh-Zahl mod Periode, z.B. [d6, Z]:
+    d6 × 1000 + Z_Wh, bei Kaskade kommt d5 × 10 000 dazu usw.
+    Gibt (wh, min_konfidenz) zurück, oder (None, None) wenn irgendeine
+    Tail-Stelle in diesem Frame nicht erkannt ist (Tor 1, Teil "value").
     """
-    chars, confs = [], []
+    wh, confs = 0, []
     for name in tail_names:
-        char, conf = frame["reads"].get(name, ("", 0))
-        if not char or not char.isdigit():
-            return None, None
-        chars.append(char)
+        if name == "Z":
+            value, conf = _read(frame, "Z")
+            if value is None:
+                return None, None
+            wh += _z_wh(value)
+        else:
+            digit, conf = _frame_digit(frame, name)
+            if digit is None:
+                return None, None
+            wh += digit * PLACE_WH[name]
         confs.append(conf)
-    return int("".join(chars)), min(confs)
+    return wh % _tail_period(tail_names), min(confs)
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +309,7 @@ def _candidates_form_staircase(candidates: list, period: int, max_power_w: int) 
     for _idx, val, _conf, t in candidates:
         if prev_val is not None:
             elapsed_min = (t - prev_t).total_seconds() / 60
-            limit = _digit_step_limit(elapsed_min, max_power_w)
+            limit = _step_limit_wh(elapsed_min, max_power_w)
             diff = (val - prev_val) % period
             if diff > limit:
                 return False
@@ -223,7 +335,7 @@ def _find_rollback_base(history: list, first_candidate: tuple, period: int,
         elapsed_min = (ct - t).total_seconds() / 60
         if elapsed_min <= 0:
             continue
-        limit = _digit_step_limit(elapsed_min, max_power_w)
+        limit = _step_limit_wh(elapsed_min, max_power_w)
         diff = (cval - val) % period
         if diff <= limit:
             return pos
@@ -285,18 +397,18 @@ def _try_kipp(history: list, candidates: list, kipp_after: int,
 
 
 def _unroll_tail_staircase(frames: list, tail_names: list,
-                            kipp_min_confidence: int, kipp_after: int,
+                            gate_min_conf: int, kipp_after: int,
                             max_power_w: int, relative_confidence: bool = False,
                             trace: list = None) -> list:
     """
-    Baut die Treppe über die Tail-Trajektorie (mod 10^len(tail_names)).
+    Baut die Treppe über die Tail-Trajektorie in Wh (mod _tail_period).
 
     Frames werden in Append-Reihenfolge durchlaufen (Index 0 -> Ende = physische
     Aufnahmereihenfolge, nicht nach 't' sortiert - siehe Ergänzung Abschnitt 4).
 
     Pro Frame, zwei Tore:
-      Tor 1 "erkannt": Tail-Stellen vorhanden, conf >= kipp_min_confidence. Sonst
-        -> Frame übersprungen (zählt nirgends mit).
+      Tor 1 "erkannt": alle Tail-Stellen haben einen value, und die kleinste
+        conf >= gate_min_conf. Sonst -> Frame übersprungen (zählt nirgends mit).
       Tor 2 "eingehängt":
         Fall A (legaler Nachfolger, Schritt <= Limit, mod-Wrap inklusive)
           -> sofort eingehängt. Die Kandidatenliste wird nur geleert, wenn
@@ -332,13 +444,13 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
         if trace is not None:
             trace.append(entry)
 
-    period = 10 ** len(tail_names)
+    period = _tail_period(tail_names)
     history = []  # [(frame_idx, value_mod_period, absoluter_wert, t, conf), ...]
     candidates = []  # [(frame_idx, value_mod_period, conf, t), ...]
 
     for idx, frame in enumerate(frames):
         value, conf = _frame_tail_value(frame, tail_names)
-        if value is None or conf < kipp_min_confidence:
+        if value is None or conf < gate_min_conf:
             note(idx=idx, step="skip")
             continue  # Tor 1 nicht passiert
 
@@ -353,13 +465,14 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
 
         _a_idx, a_val, a_abs, a_t, _a_conf = history[-1]
         elapsed_min = (t - a_t).total_seconds() / 60
-        limit = _digit_step_limit(elapsed_min, max_power_w)
+        limit = _step_limit_wh(elapsed_min, max_power_w)
         diff = (value - a_val) % period
 
         if diff <= limit:
-            # Fall A: legaler Nachfolger (auch bei Wrap, z.B. 9->0 mit diff=1
-            # weil d6 Teil der gemeinsamen Zahl ist - "joint mit d6" automatisch
-            # erzwungen, sonst wäre diff riesig und würde unten landen).
+            # Fall A: legaler Nachfolger (auch bei Wrap, z.B. Z 980 -> 20 Wh
+            # mit d6 + 1 ergibt diff = 40, weil d6 Teil der gemeinsamen Zahl
+            # ist - "joint mit d6" automatisch erzwungen; ohne d6-Tick wäre
+            # diff riesig und würde unten landen).
             history.append((idx, value, a_abs + diff, t, conf))
             note(idx=idx, step="A")
             if candidates and conf >= max(c[2] for c in candidates):
@@ -383,7 +496,7 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
     return [(idx, abs_val) for idx, _val, abs_val, _t, _conf in history]
 
 
-def _determine_tail(frames: list, kipp_min_confidence: int, kipp_after: int,
+def _determine_tail(frames: list, gate_min_conf: int, kipp_after: int,
                      max_power_w: int, relative_confidence: bool = False):
     """
     Findet die minimale Tail-Breite, die den beobachteten Carry vollständig
@@ -399,10 +512,10 @@ def _determine_tail(frames: list, kipp_min_confidence: int, kipp_after: int,
     widen_pool = list(TAIL_WIDEN_ORDER)
 
     while True:
-        period = 10 ** len(tail_names)
+        period = _tail_period(tail_names)
         trace = []
         mounted = _unroll_tail_staircase(
-            frames, tail_names, kipp_min_confidence, kipp_after, max_power_w,
+            frames, tail_names, gate_min_conf, kipp_after, max_power_w,
             relative_confidence, trace,
         )
         if not mounted:
@@ -424,32 +537,35 @@ def _determine_tail(frames: list, kipp_min_confidence: int, kipp_after: int,
 # ---------------------------------------------------------------------------
 
 def _local_digit_vote(frames: list, name: str, end_idx: int, lookback: int,
-                       kipp_min_confidence: int) -> tuple:
-    """Konfidenzgewichtete Mehrheit für 'name' über die letzten `lookback`
-    Frames bis end_idx (inklusive). Für 'D6_grenz' wird lookback=1 verwendet
-    (nur der Grenzframe selbst zählt, gegated durch Konfidenz) - ein größeres
-    Fenster würde mit älteren Frames verwässern, falls d6 genau am
-    Grenzframe tickt (alter Wert gewinnt fälschlich die Mehrheit) oder
-    fälschlich auffüllen, wenn der Grenzframe selbst leer ist."""
+                       gate_min_conf: int) -> tuple:
+    """Konfidenzgewichtete Mehrheit der ganzen Ziffer von 'name' über die
+    letzten `lookback` Frames bis end_idx (inklusive). Für 'D6_grenz' wird
+    lookback=1 verwendet (nur der Grenzframe selbst zählt, gegated durch
+    Konfidenz) - ein größeres Fenster würde mit älteren Frames verwässern,
+    falls d6 genau am Grenzframe tickt (alter Wert gewinnt fälschlich die
+    Mehrheit) oder fälschlich auffüllen, wenn der Grenzframe selbst leer ist."""
     start = max(0, end_idx - lookback + 1)
     readings = []
     for frame in frames[start:end_idx + 1]:
-        char, conf = frame["reads"].get(name, ("", 0))
-        if conf >= kipp_min_confidence:
-            readings.append((char, conf))
+        digit, conf = _frame_digit(frame, name)
+        if conf >= gate_min_conf:
+            readings.append((digit, conf))
     return _weighted_vote(readings)
 
 
 def _reconstruct_grenz(frames: list, tail_names: list, mounted: list,
-                        kipp_min_confidence: int):
+                        gate_min_conf: int):
     """
     Einstufige Rekonstruktion: Grenzframe hat kein solides Z, aber evtl. ein
     solides D6. Anker = letztes Frame, in dem D6 UND Z solide im selben Bild
     gelesen wurden (= letzter mounted-Punkt, da Mounten genau das voraussetzt).
 
-    D6_grenz == D6_letzter_Anker     -> Z = Z_letzter_Anker  (untere Schranke)
-    D6_grenz == D6_letzter_Anker + 1 -> Z = 0                (Überlauf gerade passiert)
+    D6_grenz == D6_letzter_Anker     -> Z_Wh = Z_Wh_letzter_Anker  (untere Schranke)
+    D6_grenz == D6_letzter_Anker + 1 -> Z_Wh = 0                   (Überlauf gerade passiert)
     sonst                            -> nicht rekonstruierbar
+
+    D6_grenz ist die ganze Ziffer aus _frame_digits; da Z am Grenzframe
+    fehlt, wird dabei ohne Überhang gerundet.
 
     Nur für den Standardfall implementiert, in dem der Tail genau [..., d6, Z]
     ist (immer der Fall, solange kein Kaskaden-Carry weiter nach links lief).
@@ -457,44 +573,43 @@ def _reconstruct_grenz(frames: list, tail_names: list, mounted: list,
     ehrliche Lücke als eine zweite, gestapelte Annahme (s. Abschnitt 5: die
     Tiefe der Rekonstruktion ist auf eine Stufe begrenzt, anders als die
     arithmetische Carry-Propagation in _determine_tail).
+
+    Rückgabe: (tail_wh, note) oder (None, None).
     """
     if not mounted or len(tail_names) < 2 or tail_names[-2:] != ["d6", "Z"]:
         return None, None
 
     grenz_idx = len(frames) - 1
     _last_idx, last_abs = mounted[-1]
-    period = 10 ** len(tail_names)
+    tail_l = last_abs % _tail_period(tail_names)
 
-    d6_l = (last_abs % period) // 10
-    z_l = last_abs % 10
+    d6_l = (tail_l // PLACE_WH["d6"]) % 10
+    z_l = tail_l % PLACE_WH["d6"]
 
     d6_grenz, _conf = _local_digit_vote(
-        frames, "d6", grenz_idx, lookback=1, kipp_min_confidence=kipp_min_confidence
+        frames, "d6", grenz_idx, lookback=1, gate_min_conf=gate_min_conf,
     )
-    if not d6_grenz or not d6_grenz.isdigit():
+    if d6_grenz is None:
         return None, None
 
-    d6_grenz_val = int(d6_grenz)
-
-    if d6_grenz_val == d6_l:
+    if d6_grenz == d6_l:
         z_reconstructed = z_l
-    elif d6_grenz_val == (d6_l + 1) % 10:
+    elif d6_grenz == (d6_l + 1) % 10:
         z_reconstructed = 0
     else:
         return None, None  # weder stabil noch genau +1 -> nicht rekonstruierbar
 
     # Stellen oberhalb von d6 (falls Tail breiter als 2) unverändert vom
     # letzten Anker übernehmen - sie waren dort laut Carry=0 nachweislich stabil.
-    upper_part = (last_abs % period) // 100
-    tail_val = upper_part * 100 + d6_grenz_val * 10 + z_reconstructed
-    tail_str = str(tail_val).zfill(len(tail_names))
-    return tail_str, "z_reconstructed_from_d6"
+    upper_part = tail_l - tail_l % PLACE_WH["d5"]
+    tail_wh = upper_part + d6_grenz * PLACE_WH["d6"] + z_reconstructed
+    return tail_wh, "z_reconstructed_from_d6"
 
 
 def _resolve_grenz_tail(frames: list, tail_names: list, mounted: list,
-                         kipp_min_confidence: int):
+                         gate_min_conf: int):
     """
-    Tail-Wert für den Grenzframe (= frames[-1]).
+    Tail-Wert in Wh für den Grenzframe (= frames[-1]).
     Bevorzugt: Grenzframe wurde selbst in der Treppe eingehängt -> direkt verwenden.
     Fallback: einstufige D6-Rekonstruktion.
     Sonst: (None, None) -> kein Entry.
@@ -504,24 +619,29 @@ def _resolve_grenz_tail(frames: list, tail_names: list, mounted: list,
 
     grenz_idx = len(frames) - 1
     last_idx, last_abs = mounted[-1]
-    period = 10 ** len(tail_names)
 
     if last_idx == grenz_idx:
-        return str(last_abs % period).zfill(len(tail_names)), None
+        return last_abs % _tail_period(tail_names), None
 
-    return _reconstruct_grenz(frames, tail_names, mounted, kipp_min_confidence)
+    return _reconstruct_grenz(frames, tail_names, mounted, gate_min_conf)
 
 
 # ---------------------------------------------------------------------------
 # Wert zusammensetzen
 # ---------------------------------------------------------------------------
 
-def _compose_wh(block: dict, block_names: list, tail_str: str):
-    block_str = "".join(block.get(n, "") for n in block_names)
-    seven_str = block_str + tail_str
-    if len(seven_str) != 7 or not seven_str.isdigit():
+def _compose_wh(block: dict, block_names: list, tail_wh):
+    """Block-Ziffern × Stellenwert (d1 = 10⁸ … d5 = 10⁴ Wh) + Tail in Wh.
+    None, wenn eine Block-Stelle keinen Gewinner hat oder der Tail fehlt."""
+    if tail_wh is None:
         return None
-    return int(seven_str) * 100
+    wh = tail_wh
+    for name in block_names:
+        digit = block.get(name)
+        if digit is None:
+            return None
+        wh += digit * PLACE_WH[name]
+    return wh
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +693,9 @@ def _get_last_plausible_entry():
 
 
 def _check_plausibility(value_raw, current_ts, previous_entry) -> bool:
-    """Prüft ob value_raw (Wh-Integer) gegen den Vorgänger plausibel ist."""
+    """Prüft ob value_raw (Wh-Integer) gegen den Vorgänger plausibel ist:
+    nicht rückwärts, und höchstens MAX_POWER_W × elapsed_min / 60 Wh mehr
+    (dieselbe Formel wie das Schritt-Limit pro Frame)."""
     if not isinstance(value_raw, int):
         return False
     if previous_entry is None:
@@ -590,7 +712,7 @@ def _check_plausibility(value_raw, current_ts, previous_entry) -> bool:
         return True
 
     elapsed_minutes = max((curr_time - prev_time).total_seconds() / 60, 1)
-    max_allowed = MAX_PLAUSIBLE_INCREASE_PER_15_MIN * (elapsed_minutes / 15)
+    max_allowed = MAX_POWER_W * elapsed_minutes / 60
     diff = value_raw - prev_raw
     return 0 <= diff <= max_allowed
 
@@ -646,10 +768,10 @@ def _frame_idx_nearest(frames: list, target_dt: datetime):
 
 
 def _resolve_tail_at(tail_names: list, mounted: list, target_idx: int):
-    """Tail-Wert am letzten mounted-Punkt mit idx <= target_idx ablesen.
+    """Tail-Wert in Wh am letzten mounted-Punkt mit idx <= target_idx ablesen.
     'mounted' ist nach dem vollständigen Walk final - auch rückwirkend
     gekippte Punkte stecken schon korrekt drin."""
-    period = 10 ** len(tail_names)
+    period = _tail_period(tail_names)
     candidate = None
     for idx, abs_val in mounted:
         if idx <= target_idx:
@@ -658,7 +780,7 @@ def _resolve_tail_at(tail_names: list, mounted: list, target_idx: int):
             break
     if candidate is None:
         return None
-    return str(candidate % period).zfill(len(tail_names))
+    return candidate % period
 
 
 def _maybe_overwrite_previous(frames: list, tail_names: list, mounted: list,
@@ -686,11 +808,11 @@ def _maybe_overwrite_previous(frames: list, tail_names: list, mounted: list,
     if target_idx is None:
         return False
 
-    tail_str = _resolve_tail_at(tail_names, mounted, target_idx)
-    if tail_str is None:
+    tail_wh = _resolve_tail_at(tail_names, mounted, target_idx)
+    if tail_wh is None:
         return False
 
-    new_wh = _compose_wh(block, block_names, tail_str)
+    new_wh = _compose_wh(block, block_names, tail_wh)
     if new_wh is None:
         return False
 
@@ -767,23 +889,33 @@ class ValueResult:
     trace: list = field(default_factory=list)  # Treppen-Protokoll, nur Diagnose
 
 
+def _frames_reader(frames: list) -> str:
+    """Reader, der die Frames gelesen hat (Feld "reader" im Frame, sonst
+    READER aus config.py)."""
+    return (frames[-1].get("reader") if frames else None) or READER
+
+
 def compute_value(frames: list,
-                  kipp_min_confidence: int = KIPP_MIN_CONFIDENCE,
+                  gate_min_conf: Optional[int] = None,
                   kipp_after: int = KIPP_AFTER,
                   max_power_w: int = MAX_POWER_W,
                   lookback: int = CONSOLIDATE_LOOKBACK,
                   relative_confidence: bool = KIPP_RELATIVE_CONFIDENCE) -> ValueResult:
     """
-    Wert am Grenzframe (= frames[-1]) aus dem Puffer berechnen.
+    Wert in Wh am Grenzframe (= frames[-1]) aus dem Puffer berechnen.
 
     Reine Funktion: liest keine Dateien, ruft keine Kamera, schreibt nichts.
     Der Live-Pfad (consolidate) und der Replay-Prüfstand rufen dieselbe
     Funktion auf. Die Parameter haben die config-Werte als Default, damit der
-    Prüfstand sie variieren kann.
+    Prüfstand sie variieren kann. gate_min_conf (Tor 1) None =
+    GATE_MIN_CONF des Readers, der die Frames gelesen hat.
     """
+    if gate_min_conf is None:
+        gate_min_conf = GATE_MIN_CONF[_frames_reader(frames)]
+
     # ── Carry-first: Tail-Breite + Treppe bestimmen (Abschnitt 1+2) ──────
     tail_names, mounted, _period, trace = _determine_tail(
-        frames, kipp_min_confidence, kipp_after, max_power_w, relative_confidence
+        frames, gate_min_conf, kipp_after, max_power_w, relative_confidence,
     )
     block_names = [n for n in BOX_NAMES if n not in tail_names]
     log.info("Tail: %s  Block: %s", tail_names, block_names)
@@ -807,12 +939,13 @@ def compute_value(frames: list,
     log.info("Block-Vote: %s", result.block)
 
     # ── Grenzwert auflösen (direkt oder einstufig rekonstruiert) ─────────
-    tail_str, note = _resolve_grenz_tail(frames, tail_names, mounted, kipp_min_confidence)
-    if tail_str is None:
+    tail_wh, note = _resolve_grenz_tail(frames, tail_names, mounted,
+                                        gate_min_conf)
+    if tail_wh is None:
         result.reason = "Grenzwert nicht auflösbar (leeres Z, keine passende Rekonstruktion)"
         return result
 
-    wh = _compose_wh(result.block, block_names, tail_str)
+    wh = _compose_wh(result.block, block_names, tail_wh)
     if wh is None:
         result.reason = "Block-Vote unvollständig"
         return result
