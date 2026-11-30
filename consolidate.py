@@ -271,6 +271,38 @@ def _step_limit_wh(elapsed_min: float, max_power_w: int) -> int:
     return max(1, math.ceil(max_power_w * elapsed_min / 60))
 
 
+# Rückschritte unter einer halben Z-Ziffer (100 Wh) sind Lese-Rauschen des
+# stufenlosen Z-Werts (an serie-20261115 gemessen: bis 40 Wh, in rund 8 % der
+# Schritte). Echte Fehllesungen sind mindestens eine Z-Ziffer und bleiben
+# Widersprüche für die Kipp-Regel. Tesseract liefert nur ganze Z-Ziffern, für
+# Tesseract wirkt die Toleranz also nie.
+NOISE_BACK_WH = 50
+
+
+def _legal_step(prev_val: int, val: int, elapsed_min: float, period: int,
+                max_power_w: int):
+    """
+    Ist val ein legaler Nachfolger von prev_val (beide Tail-Wh mod period)?
+    Einzige Stelle, die das entscheidet: Treppe, Kandidaten-Treppe und
+    Rücksetzpunkt der Kipp-Regel nutzen dieselbe Regel.
+
+    Rückgabe (schritt_wh, anker_wert) oder None (Widerspruch):
+      rückwärts um weniger als NOISE_BACK_WH -> (0, prev_val): Rauschen,
+          bestätigt den Anker, der Anker bleibt auf seinem Wert (sonst folgte
+          die Treppe dem Rauschen nach unten)
+      vorwärts bis zum Schritt-Limit, mod-Wrap eingeschlossen -> (diff, val)
+    Der Rückschritt wird zuerst geprüft: nach sehr langer Pause (Limit fast
+    eine ganze Periode) ist ein kleiner Rückschritt plausibler als ein
+    Vorwärtsschritt um fast die ganze Periode.
+    """
+    diff = (val - prev_val) % period
+    if 0 < period - diff < NOISE_BACK_WH:
+        return 0, prev_val
+    if diff <= _step_limit_wh(elapsed_min, max_power_w):
+        return diff, val
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Tail-Wert pro Frame
 # ---------------------------------------------------------------------------
@@ -309,10 +341,10 @@ def _candidates_form_staircase(candidates: list, period: int, max_power_w: int) 
     for _idx, val, _conf, t in candidates:
         if prev_val is not None:
             elapsed_min = (t - prev_t).total_seconds() / 60
-            limit = _step_limit_wh(elapsed_min, max_power_w)
-            diff = (val - prev_val) % period
-            if diff > limit:
+            step = _legal_step(prev_val, val, elapsed_min, period, max_power_w)
+            if step is None:
                 return False
+            val = step[1]
         prev_val, prev_t = val, t
     return True
 
@@ -335,9 +367,7 @@ def _find_rollback_base(history: list, first_candidate: tuple, period: int,
         elapsed_min = (ct - t).total_seconds() / 60
         if elapsed_min <= 0:
             continue
-        limit = _step_limit_wh(elapsed_min, max_power_w)
-        diff = (cval - val) % period
-        if diff <= limit:
+        if _legal_step(val, cval, elapsed_min, period, max_power_w) is not None:
             return pos
     return None
 
@@ -384,9 +414,13 @@ def _try_kipp(history: list, candidates: list, kipp_after: int,
                 if not new_history:
                     new_history.append((cidx, cval, cval, ct, cconf))
                     continue
-                _li, lv, la, _lt, _lc = new_history[-1]
-                cdiff = (cval - lv) % period
-                new_history.append((cidx, cval, la + cdiff, ct, cconf))
+                _li, lv, la, lt, _lc = new_history[-1]
+                # legal by construction: base -> first candidate checked by
+                # _find_rollback_base, candidates among themselves by
+                # _candidates_form_staircase
+                step, anchor = _legal_step(lv, cval, (ct - lt).total_seconds() / 60,
+                                           period, max_power_w)
+                new_history.append((cidx, anchor, la + step, ct, cconf))
             return new_history, base_pos is None
 
         narrowed = [c for c in strong if c[2] >= required_conf]
@@ -410,7 +444,8 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
       Tor 1 "erkannt": alle Tail-Stellen haben einen value, und die kleinste
         conf >= gate_min_conf. Sonst -> Frame übersprungen (zählt nirgends mit).
       Tor 2 "eingehängt":
-        Fall A (legaler Nachfolger, Schritt <= Limit, mod-Wrap inklusive)
+        Fall A (legaler Nachfolger nach _legal_step: Schritt <= Limit,
+          mod-Wrap inklusive, oder Rückschritt < NOISE_BACK_WH als Rauschen)
           -> sofort eingehängt. Die Kandidatenliste wird nur geleert, wenn
           diese Bestätigung mindestens so sicher gelesen ist wie der
           sicherste gesammelte Widerspruch - sonst würde eine einzige
@@ -465,15 +500,16 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
 
         _a_idx, a_val, a_abs, a_t, _a_conf = history[-1]
         elapsed_min = (t - a_t).total_seconds() / 60
-        limit = _step_limit_wh(elapsed_min, max_power_w)
-        diff = (value - a_val) % period
+        step = _legal_step(a_val, value, elapsed_min, period, max_power_w)
 
-        if diff <= limit:
+        if step is not None:
             # Fall A: legaler Nachfolger (auch bei Wrap, z.B. Z 980 -> 20 Wh
             # mit d6 + 1 ergibt diff = 40, weil d6 Teil der gemeinsamen Zahl
             # ist - "joint mit d6" automatisch erzwungen; ohne d6-Tick wäre
-            # diff riesig und würde unten landen).
-            history.append((idx, value, a_abs + diff, t, conf))
+            # diff riesig und würde unten landen). Ein kleiner Rückschritt
+            # (Rauschen) bestätigt den Anker: Schritt 0, Anker bleibt.
+            diff, anchor = step
+            history.append((idx, anchor, a_abs + diff, t, conf))
             note(idx=idx, step="A")
             if candidates and conf >= max(c[2] for c in candidates):
                 candidates = []
