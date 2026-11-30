@@ -1,31 +1,31 @@
 #!/usr/bin/env python3
 """
-Minutentakt-Sammler für den Stromzähler.
+Per-minute collector for the electricity meter.
 
-Aufruf via cron:
+Run via cron:
   1-14,16-29,31-44,46-59 * * * *  /usr/bin/python3 /home/jonny/stromzaehler-pi/tick.py
 
-Pro Lauf (__main__):
-  1. Exklusiven Lock holen (bei Konkurrenz: still beenden)
-  2. tick(keep_photo=False) rufen
-  3. Lock freigeben
+Per run (__main__):
+  1. Take the exclusive lock (if taken: exit quietly)
+  2. Call tick(keep_photo=False)
+  3. Release the lock
 
 tick(keep_photo):
-  1. Foto aufnehmen (IR-LED an/aus, rpicam-still)
-  2. Zähler im Foto finden (locate_boxes: Anker vs REF_ANCHOR, BOXES verschoben),
-     dann alle 7 Boxen lesen (read_boxes aus boxen.py). Ohne Anker kein Frame:
-     unverschobene Boxen würden systematisch falsch lesen.
-  3. Frame bauen und an Ring-Puffer anhängen (cap RING_BUFFER_SIZE, atomar)
-  4. Foto verwerfen (keep_photo=False) oder am festen Pfad liegen lassen (True)
+  1. Take a photo (IR LED on/off, rpicam-still)
+  2. Locate the meter in the photo (locate_boxes: anchor vs REF_ANCHOR, BOXES
+     moved), then read all 7 boxes (read_boxes from boxen.py). No anchor, no
+     frame: boxes that were not moved would misread systematically.
+  3. Build the frame and append it to the ring buffer (cap RING_BUFFER_SIZE, atomic)
+  4. Drop the photo (keep_photo=False) or leave it at the fixed path (True)
 
-Nichts wird committed. Kein entry.json. Das ist consolidate()-Aufgabe.
-Lock liegt im Aufrufer – tick() selbst greift ihn nie (flock ist nicht reentrant,
-consolidate hält ihn schon, wenn es tick() ruft).
+Nothing is committed. No entry.json. That is consolidate()'s job.
+The lock is held by the caller - tick() never takes it itself (flock is not
+reentrant, and consolidate already holds it when it calls tick()).
 
-Dateipfade (alle gitignored, aus config.py):
-  RING_BUFFER_PATH   – aktiver Frame-Puffer (JSON)
-  KEEP_PHOTO_PATH    – Grenzfoto für consolidate
-  RAW_FRAMES_LOG_PATH – Rohframe-JSONL (rotierend)
+File paths (all gitignored, from config.py):
+  RING_BUFFER_PATH    - active frame buffer (JSON)
+  KEEP_PHOTO_PATH     - boundary photo for consolidate
+  RAW_FRAMES_LOG_PATH - raw frame JSONL (rotating)
 """
 import fcntl
 import json
@@ -53,13 +53,13 @@ from config import (
 )
 
 # ---------------------------------------------------------------------------
-# Konstanten
+# Constants
 # ---------------------------------------------------------------------------
 LED_PIN_01    = 17
 LED_PIN_02    = 27
 LOCK_PATH  = os.path.join(DATA_REPO_DIR, "tick.lock")
-_TS_FMT    = "%Y-%m-%dT%H:%M:%S"   # ohne Z (wird manuell angehängt)
-_TS_BASIC  = "%Y%m%dT%H%M%S"       # Basic-Format für Dateinamen/Labels
+_TS_FMT    = "%Y-%m-%dT%H:%M:%S"   # without Z (appended by hand)
+_TS_BASIC  = "%Y%m%dT%H%M%S"       # basic format for file names/labels
 
 # ---------------------------------------------------------------------------
 # Logger
@@ -71,8 +71,8 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-# Zweiter Logger: Rohframes als JSONL, größenbegrenzt, getrennt vom INFO-Log.
-# backupCount=1: aktive Datei + eine rotierte ≈ 1 MB Deckel.
+# Second logger: raw frames as JSONL, size-capped, separate from the INFO log.
+# backupCount=1: active file + one rotated file ≈ 1 MB cap.
 _frame_log = logging.getLogger("raw_frames")
 _frame_log.propagate = False
 _frame_handler = logging.handlers.RotatingFileHandler(
@@ -87,7 +87,7 @@ _frame_log.setLevel(logging.INFO)
 
 
 # ---------------------------------------------------------------------------
-# Timestamp-Helfer
+# Timestamp helpers
 # ---------------------------------------------------------------------------
 
 def _fmt(dt: datetime) -> str:
@@ -96,7 +96,7 @@ def _fmt(dt: datetime) -> str:
 
 
 def _fmt_basic(dt: datetime) -> str:
-    """datetime → '20260623T180107Z'  (Basic-Format, für Dateinamen/Labels)"""
+    """datetime → '20260623T180107Z'  (basic format, for file names/labels)"""
     return dt.strftime(_TS_BASIC) + "Z"
 
 
@@ -106,9 +106,9 @@ def _fmt_basic(dt: datetime) -> str:
 
 def _acquire_lock():
     """
-    Versucht exklusiven Non-Blocking-Lock auf LOCK_PATH.
-    Gibt das geöffnete File-Objekt zurück, oder None wenn belegt.
-    Der Lock bleibt bis zum Prozessende / close() offen.
+    Tries an exclusive non-blocking lock on LOCK_PATH.
+    Returns the open file object, or None if it is taken.
+    The lock stays held until the process ends / close().
     """
     lf = open(LOCK_PATH, "w")
     try:
@@ -120,14 +120,14 @@ def _acquire_lock():
 
 
 # ---------------------------------------------------------------------------
-# Foto aufnehmen
+# Take a photo
 # ---------------------------------------------------------------------------
 
 def _take_photo(path: str) -> None:
     """
-    Nimmt ein volles Rohfoto auf und schreibt es nach `path`.
-    IR-LED an → warten → rpicam-still → LED aus.
-    GPIO wird immer aufgeräumt (finally).
+    Takes a full raw photo and writes it to `path`.
+    IR LED on → wait → rpicam-still → LED off.
+    GPIO is always cleaned up (finally).
     """
     GPIO.setmode(GPIO.BCM)
     GPIO.setup(LED_PIN_01, GPIO.OUT)
@@ -161,11 +161,11 @@ def _take_photo(path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Ring-Puffer
+# Ring buffer
 # ---------------------------------------------------------------------------
 
 def _load_buffer() -> dict:
-    """Lädt den Ring-Puffer. Gibt leere Struktur zurück wenn nicht vorhanden."""
+    """Loads the ring buffer. Returns an empty structure if there is none."""
     if not os.path.isfile(RING_BUFFER_PATH):
         return {"frames": []}
     with open(RING_BUFFER_PATH, encoding="utf-8") as f:
@@ -173,7 +173,7 @@ def _load_buffer() -> dict:
 
 
 def _save_buffer(buf: dict) -> None:
-    """Schreibt den Puffer atomar: temp-Datei → rename."""
+    """Writes the buffer atomically: temp file → rename."""
     fd, tmp = tempfile.mkstemp(
         dir=os.path.dirname(RING_BUFFER_PATH), suffix=".tmp"
     )
@@ -190,15 +190,15 @@ def _save_buffer(buf: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Frame bauen
+# Build a frame
 # ---------------------------------------------------------------------------
 
 def _make_frame(now: datetime, reads: dict) -> dict:
     """
-    Erzeugt einen Frame-Datensatz.
+    Builds one frame record.
 
-    reads : {boxname: (zeichen, konfidenz)} wie von read_boxes() geliefert
-    t ist Diagnose-Label/Join-Key, kein Logik-Treiber.
+    reads : {boxname: (char, confidence)} as returned by read_boxes()
+    t is a diagnostic label/join key, it does not drive any logic.
     """
     return {
         "t": _fmt(now),
@@ -210,23 +210,23 @@ def _make_frame(now: datetime, reads: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Kern
+# Core
 # ---------------------------------------------------------------------------
 
 def tick(keep_photo: bool = False) -> None:
     """
-    Nimmt ein Foto auf, liest alle Boxen und hängt den Frame an den Ring-Puffer.
+    Takes a photo, reads all boxes and appends the frame to the ring buffer.
 
-    keep_photo=False : Foto wird nach dem Aufnehmen gelöscht (Minutenlauf).
-    keep_photo=True  : Foto bleibt an KEEP_PHOTO_PATH liegen (Grenzlauf,
-                       consolidate übernimmt es als foto.jpg im Entry-Ordner).
+    keep_photo=False : the photo is deleted after reading (per-minute run).
+    keep_photo=True  : the photo stays at KEEP_PHOTO_PATH (boundary run;
+                       consolidate takes it over as foto.jpg in the entry folder).
 
-    Lock muss vom Aufrufer gehalten werden – tick() greift ihn nie selbst.
+    The lock must be held by the caller - tick() never takes it itself.
     """
     now = datetime.now(timezone.utc)
     debug_label = _fmt_basic(now) if DEBUG_BOX_CROPS else None
 
-    # ── Foto aufnehmen ────────────────────────────────────────────────────
+    # ── Take the photo ────────────────────────────────────────────────────
     if keep_photo:
         foto_path = KEEP_PHOTO_PATH
         cleanup_foto = False
@@ -240,7 +240,7 @@ def tick(keep_photo: bool = False) -> None:
 
     try:
         _take_photo(foto_path)
-        boxes, anchor = locate_boxes(foto_path)   # AnchorError -> kein Frame
+        boxes, anchor = locate_boxes(foto_path)   # AnchorError -> no frame
         reads = read_boxes(
             foto_path,
             debug_label=debug_label,
@@ -250,7 +250,7 @@ def tick(keep_photo: bool = False) -> None:
         log.info("Frame %s: %s  anchor %s", _fmt(now),
                  {k: v for k, v in reads.items()}, anchor_shift(anchor))
     except Exception as e:
-        log.error("Aufnahme oder OCR fehlgeschlagen: %s", e)
+        log.error("Photo or reading failed: %s", e)
         if cleanup_foto:
             try:
                 os.unlink(foto_path)
@@ -266,37 +266,37 @@ def tick(keep_photo: bool = False) -> None:
 
     frame = _make_frame(now, reads)
 
-    # ── Rohframe loggen ───────────────────────────────────────────────────
+    # ── Log the raw frame ─────────────────────────────────────────────────
     _frame_log.info(json.dumps(frame, ensure_ascii=False))
 
-    # ── Ring-Puffer aktualisieren ─────────────────────────────────────────
+    # ── Update the ring buffer ────────────────────────────────────────────
     buf = _load_buffer()
     buf["frames"].append(frame)
-    # Älteste Frames abschneiden, wenn Cap überschritten
+    # Cut off the oldest frames when the cap is exceeded
     if len(buf["frames"]) > RING_BUFFER_SIZE:
         buf["frames"] = buf["frames"][-RING_BUFFER_SIZE:]
     _save_buffer(buf)
 
     log.info(
-        "Frame an Puffer gehängt (%d/%d). keep_photo=%s",
+        "Frame appended to buffer (%d/%d). keep_photo=%s",
         len(buf["frames"]), RING_BUFFER_SIZE, keep_photo,
     )
 
 
 # ---------------------------------------------------------------------------
-# Einstiegspunkt (Minutenlauf)
+# Entry point (per-minute run)
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     lock = _acquire_lock()
     if lock is None:
-        log.info("Lock belegt – vorheriger Tick läuft noch. Beende.")
+        log.info("Lock taken - previous tick still running. Exiting.")
         sys.exit(0)
 
     try:
         tick(keep_photo=False)
     except Exception as e:
-        log.exception("Unerwarteter Fehler in tick(): %s", e)
+        log.exception("Unexpected error in tick(): %s", e)
         sys.exit(1)
     finally:
         lock.close()

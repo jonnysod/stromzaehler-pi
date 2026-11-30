@@ -5,12 +5,12 @@ for every reference time, replay the consolidate run at that moment (last
 RING_BUFFER_SIZE photos, compute_value) and check the value.
 
 Two values per reference time:
-  sofort      - what the consolidate run at that moment writes
-  korrigiert  - what that entry holds after the next run (15 min later) may
-                have overwritten it (Abschnitt 7), with the same rules as
-                consolidate(): only an existing entry is corrected, and only
-                when the later run itself writes an entry
-A value is 'richtig' when it equals stand_min or stand_max of the reference.
+  immediate  - what the consolidate run at that moment writes
+  corrected  - what that entry holds after the next run (15 min later) may
+               have overwritten it, with the same rules as consolidate():
+               only an existing entry is corrected, and only when the later
+               run itself writes an entry
+A value is 'correct' when it equals stand_min or stand_max of the reference.
 
 Values are Wh; for the comparison they are cut to the 7 meter digits
 (100 Wh, rounded down), like the reference.
@@ -52,20 +52,20 @@ def _fmt(wh):
 
 def _verdict(value, ref):
     if value is None:
-        return "kein_wert"
-    return "richtig" if value in (ref["stand_min"], ref["stand_max"]) else "falsch"
+        return "no_value"
+    return "correct" if value in (ref["stand_min"], ref["stand_max"]) else "wrong"
 
 
-def _corrected(sofort, later_frames, later, t):
+def _corrected(immediate, later_frames, later, t):
     """Value of the entry at t after the run at t + 15 min (see consolidate())."""
-    if sofort is None or later.wh is None or not later.mounted:
-        return sofort
+    if immediate is None or later.wh is None or not later.mounted:
+        return immediate
     idx = _frame_idx_nearest(later_frames, t)
     tail = _resolve_tail_at(later.tail_names, later.mounted, idx)
     if tail is None:
-        return sofort
+        return immediate
     new = _compose_wh(later.block, later.block_names, tail)
-    return sofort if new is None else _fmt(new)
+    return immediate if new is None else _fmt(new)
 
 
 def main():
@@ -117,23 +117,23 @@ def main():
     print(f"reader: {a.reader}   cache: {os.path.basename(cache_file)}   "
           f"gate {gate}   {len(refs)} reference times")
     for rel in (False, True):
-        counts = {k: {"richtig": 0, "falsch": 0, "kein_wert": 0} for k in ("sofort", "korrigiert")}
+        counts = {k: {"correct": 0, "wrong": 0, "no_value": 0} for k in ("immediate", "corrected")}
         for ref in refs:
             t = datetime.strptime(ref["zeit_utc"], REF_T_FMT).replace(tzinfo=timezone.utc)
             frames = buffer_up_to(t)
-            sofort = _fmt(compute_value(frames, relative_confidence=rel, **params).wh)
+            immediate = _fmt(compute_value(frames, relative_confidence=rel, **params).wh)
             later_frames = buffer_up_to(t + RUN_EVERY)
             later = compute_value(later_frames, relative_confidence=rel, **params)
-            korr = _corrected(sofort, later_frames, later, t)
-            vs, vk = _verdict(sofort, ref), _verdict(korr, ref)
-            counts["sofort"][vs] += 1
-            counts["korrigiert"][vk] += 1
+            corrected = _corrected(immediate, later_frames, later, t)
+            vi, vc = _verdict(immediate, ref), _verdict(corrected, ref)
+            counts["immediate"][vi] += 1
+            counts["corrected"][vc] += 1
             if a.details:
-                print(f"  rel {'an ' if rel else 'aus'} {ref['zeit_lokal']}  {ref['ablesung']:<24} "
-                      f"sofort {sofort or '-':<8} {vs:<10} korrigiert {korr or '-':<8} {vk}")
+                print(f"  rel {'on ' if rel else 'off'} {ref['zeit_lokal']}  {ref['ablesung']:<24} "
+                      f"immediate {immediate or '-':<8} {vi:<9} corrected {corrected or '-':<8} {vc}")
         for k, c in counts.items():
-            print(f"rel. conf {'an ' if rel else 'aus'}  {k:<10}  richtig {c['richtig']:2}  "
-                  f"falsch {c['falsch']:2}  kein Wert {c['kein_wert']:2}")
+            print(f"rel. conf {'on ' if rel else 'off'}  {k:<10}  correct {c['correct']:2}  "
+                  f"wrong {c['wrong']:2}  no value {c['no_value']:2}")
 
 
 if __name__ == "__main__":

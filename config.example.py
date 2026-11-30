@@ -1,97 +1,99 @@
-# Vorlage für config.py
-# Kopiere diese Datei zu config.py und trage deine eigenen Werte ein:
+# Template for config.py
+# Copy this file to config.py and fill in your own values:
 #   cp config.example.py config.py
-# config.py selbst wird nicht committed (siehe .gitignore).
+# config.py itself is not committed (see .gitignore).
 
 # ---------------------------------------------------------------------------
-# Pfade (Daten-Repo und flüchtige Arbeitsdateien)
+# Paths (data repo and volatile working files)
 # ---------------------------------------------------------------------------
 
-# Absoluter Pfad zum lokalen Klon des Daten-Repos (z.B. stromzaehler-daten)
+# Absolute path to the local clone of the data repo (e.g. stromzaehler-daten)
 DATA_REPO_DIR = "/home/jonny/stromzaehler-daten"
 
-# Ring-Puffer: Frame-JSON (gitignored, flüchtig)
+# Ring buffer: frame JSON (gitignored, volatile)
 RING_BUFFER_PATH = "/home/jonny/stromzaehler-daten/tick_state.json"
 
-# Grenzfoto: von tick(keep_photo=True) hier abgelegt, von consolidate übernommen
+# Boundary photo: left here by tick(keep_photo=True), taken over by consolidate
 KEEP_PHOTO_PATH = "/home/jonny/stromzaehler-daten/boundary.jpg"
 
-# Rohframe-Log: JSONL, eine Zeile pro Frame (gitignored, rotierend ~1 MB)
+# Raw frame log: JSONL, one line per frame (gitignored, rotating ~1 MB)
 RAW_FRAMES_LOG_PATH = "/home/jonny/stromzaehler-daten/raw_frames.jsonl"
 
 # ---------------------------------------------------------------------------
-# Ring-Puffer & Konsolidierung
+# Ring buffer & consolidation
 # ---------------------------------------------------------------------------
 
-# Maximale Anzahl Frames im Ring-Puffer (Reserve: ~45 min, läuft cron-unabhängig)
+# Maximum number of frames in the ring buffer (reserve: ~45 min, independent of cron)
 RING_BUFFER_SIZE = 45
 
-# Wie viele der jüngsten Frames consolidate() für den Vote heranzieht
+# How many of the newest frames consolidate() uses for the vote
 CONSOLIDATE_LOOKBACK = 30
 
 # ---------------------------------------------------------------------------
-# Debug: Box-Crops (nur während der Kalibrierung aktivieren)
+# Debug: box crops (enable only while calibrating)
 # ---------------------------------------------------------------------------
 
-# Setzt auf True, um pro Frame 7 TIF-Crops zu schreiben (SD-Verschleiß beachten!)
+# Set to True to write 7 TIF crops per frame (mind the SD card wear!)
 DEBUG_BOX_CROPS = False
 
-# Zielverzeichnis für die TIF-Crops (gitignored); Retention via systemd-tmpfiles
+# Target directory for the TIF crops (gitignored); retention via systemd-tmpfiles
 DEBUG_BOX_CROPS_DIR = "/home/jonny/stromzaehler-daten/debug_crops"
 
 # ---------------------------------------------------------------------------
-# Reader: womit die Ziffern gelesen werden
+# Reader: what reads the digits
 # ---------------------------------------------------------------------------
 
-# "jomjol": CNN-Modell von AI-on-the-edge (stufenloser Wert pro Rolle)
-# "tesseract": OCR wie bisher (ganze Ziffer pro Box)
+# "jomjol": CNN model from AI-on-the-edge (continuous value per roll)
+# "tesseract": OCR as before (whole digit per box)
 READER = "jomjol"
 
-# jomjol-Modelle, relativ zum Repo-Verzeichnis (oder absolut).
-# dig-cont liefert den Wert, class11 nur einen Rohwert für Vergleiche
-# (None = class11 nicht laufen lassen).
+# jomjol models, relative to the repo directory (or absolute).
+# dig-cont gives the value, class11 only a raw value for comparisons
+# (None = don't run class11).
 JOMJOL_MODEL = "models/dig-cont_0900_s3_q.tflite"
 JOMJOL_CLASS11_MODEL = "models/dig-class11_1910_s2_q.tflite"
 
-# Tor 1 "erkannt", pro Reader, weil die Konfidenzen nicht vergleichbar sind:
-#   tesseract: Tesseract-Konfidenz. Bewusst niedrig - korrekte Reads haben bei
-#              Unschärfe oft conf ~5, Fehlreads oft 0.
-#   jomjol   : round(100 * (p(n) + p(Nachbar))), siehe boxen.jomjol_decode.
-# Ein Read zählt für die Treppe nur ab dieser Konfidenz. An echten Daten nachtunen.
+# Gate 1 "recognized", per reader, because the confidences are not comparable:
+#   tesseract: Tesseract confidence. Deliberately low - correct reads often
+#              have conf ~5 when blurry, misreads often 0.
+#   jomjol   : round(100 * (p(n) + p(neighbour))), see boxen.jomjol_decode.
+# A read counts for the staircase only from this confidence on. Tune on real data.
 GATE_MIN_CONF = {"tesseract": 5, "jomjol": 50}
 
 # ---------------------------------------------------------------------------
-# Kipp-Regel (Anker-Revision im Tail-Entrollen, siehe plan-consolidate-ergaenzung.md)
+# Kipp rule (rolling back the tail anchor in the staircase, see consolidate.py)
 # ---------------------------------------------------------------------------
 
-# Nach so vielen untereinander monotonen Widerspruchs-Frames (seit der letzten
-# ausreichend sicheren Bestätigung der Historie) wird der Anker gekippt.
+# After this many contradicting frames that are monotone among themselves
+# (since the last sufficiently sure confirmation of the history), the tail
+# anchor is kipped.
 KIPP_AFTER = 3
 
-# Experimentell: Widerspruchs-Frames zählen nur, wenn ihre Konfidenz mindestens
-# so hoch ist wie die höchste der Lesungen, die beim Kippen verworfen würden.
-# Im Zufallstest schadete das; an echten Daten mit replay.py vergleichen.
+# Experimental: contradicting frames count only if their confidence is at
+# least as high as the highest of the reads a kipp would drop.
+# Harmful in a random test; compare on real data with replay_consolidate.py.
 KIPP_RELATIVE_CONFIDENCE = False
 
-# Angenommene maximale Hauslast in Watt. Bestimmt das Schritt-Limit pro Frame
-# (ceil(MAX_POWER_W * elapsed_min / 60) Wh, 1-Minuten-Floor gegen
-# NTP-Rückwärtssprünge) und die Plausibilität zwischen zwei Entries
-# (MAX_POWER_W * elapsed_min / 60 Wh). Anheben bei Wallbox/Wärmepumpe.
+# Assumed maximum household load in watts. Sets the step limit per frame
+# (ceil(MAX_POWER_W * elapsed_min / 60) Wh, 1-minute floor against NTP jumps
+# back in time) and the plausibility between two entries
+# (MAX_POWER_W * elapsed_min / 60 Wh). Raise for a wallbox/heat pump.
 MAX_POWER_W = 10000
 
 # ---------------------------------------------------------------------------
-# Plausibilität & Startwert
+# Plausibility & initial value
 # ---------------------------------------------------------------------------
 
-# Manuell abgelesener Startwert als Wh-Integer, falls noch keine (plausible)
-# Messung existiert oder die letzte außerhalb von SEARCH_DAYS_FOR_PLAUSIBLE_DATA liegt.
-# Beispiel: Ablesung 52983.8 kWh → siebenstellig 0529838 → 52983800 Wh
+# Initial value read by hand, as a Wh integer, used when there is no
+# (plausible) measurement yet or the last one is older than
+# SEARCH_DAYS_FOR_PLAUSIBLE_DATA.
+# Example: reading 52983.8 kWh → seven digits 0529838 → 52983800 Wh
 INITIAL_VALUE = 0
 INITIAL_VALUE_TIMESTAMP = "2026-01-01T00:00:00Z"
 
-# Nur noch für den Altpfad capture.py. consolidate.py leitet die Plausibilität
-# aus MAX_POWER_W ab.
+# Only for the old path capture.py. consolidate.py derives plausibility from
+# MAX_POWER_W.
 MAX_PLAUSIBLE_INCREASE_PER_15_MIN = 5000
 
-# Wie viele Tage rückwirkend nach der letzten plausiblen Messung gesucht wird.
+# How many days back to search for the last plausible measurement.
 SEARCH_DAYS_FOR_PLAUSIBLE_DATA = 7

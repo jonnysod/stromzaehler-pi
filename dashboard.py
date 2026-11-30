@@ -46,7 +46,7 @@ def scan_data():
         if data.get("plausible") and isinstance(value_raw, int):
             plausible_entries.append({
                 "timestamp": timestamp,
-                "value": value_raw,   # Wh-Integer; Anzeige teilt clientseitig durch 1000
+                "value": value_raw,   # Wh integer; the page divides by 1000 on the client
             })
         else:
             implausible_timestamps.append(timestamp)

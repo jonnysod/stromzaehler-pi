@@ -17,13 +17,13 @@ from config import (
 LED_PIN = 27
 DATA_DIR = os.path.join(DATA_REPO_DIR, "data")
 
-# Ordnername: Basic-Format (keine Trennzeichen, dateisystemsicher)
+# Folder name: basic format (no separators, safe for file systems)
 FOLDER_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%S"
-# entry.json: Extended-Format (lesbarer, gültiges ISO 8601)
+# entry.json: extended format (more readable, valid ISO 8601)
 ENTRY_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
-# Beide immer in UTC, "Z" wird beim Schreiben manuell angehängt.
-# Beim Parsen erkennt strptime mit "%z" das literale "Z" seit Python 3.7
-# automatisch als UTC-Offset und liefert ein zeitzonenbewusstes datetime.
+# Both always in UTC, the "Z" is appended by hand when writing.
+# When parsing, strptime with "%z" has accepted the literal "Z" as UTC offset
+# since Python 3.7 and returns a timezone-aware datetime.
 
 MAX_ATTEMPTS = 3
 
@@ -98,11 +98,11 @@ def sha256_of_file(path):
 
 
 def get_previous_entry():
-    # Geht von neuestem zu ältestem Ordner durch und überspringt dabei
-    # Ordner ohne (oder noch ohne) entry.json - z.B. den gerade erst
-    # angelegten eigenen Ordner, oder Reste eines abgebrochenen Laufs.
-    # Wichtig: muss aufgerufen werden, BEVOR der neue entry_dir angelegt
-    # wird, sonst würde dieser sich selbst als "vorherigen" Eintrag sehen.
+    # Walks from the newest to the oldest folder and skips folders without
+    # (or not yet with) entry.json - e.g. its own, just created folder, or
+    # leftovers of an aborted run.
+    # Important: must be called BEFORE the new entry_dir is created,
+    # otherwise it would see itself as the "previous" entry.
     if not os.path.isdir(DATA_DIR):
         return None
 
@@ -136,10 +136,10 @@ def get_last_plausible_entry():
         try:
             entry_time = parse_folder_timestamp(entry_name)
         except ValueError:
-            continue  # Ordnername entspricht nicht dem erwarteten Format
+            continue  # folder name does not match the expected format
 
         if entry_time < cutoff:
-            continue  # außerhalb des Suchfensters, Datei wird gar nicht erst geöffnet
+            continue  # outside the search window, the file is not even opened
 
         entry_file = os.path.join(DATA_DIR, entry_name, "entry.json")
         if not os.path.isfile(entry_file):
@@ -166,14 +166,14 @@ def check_plausibility(value, current_timestamp, previous_entry):
 
     previous_value = previous_entry.get("value_raw", "")
     if len(previous_value) != 6 or not previous_value.isdigit():
-        return True  # vorheriger Wert selbst nicht verlässlich, kein Vergleich möglich
+        return True  # previous value itself not reliable, no comparison possible
 
     previous_timestamp = previous_entry.get("timestamp")
     try:
         previous_time = parse_entry_timestamp(previous_timestamp)
         current_time = parse_entry_timestamp(current_timestamp)
     except (TypeError, ValueError):
-        return True  # Zeitstempel fehlt/ungültig, kein zeitbasierter Vergleich möglich
+        return True  # timestamp missing/invalid, no time-based comparison possible
 
     elapsed_minutes = max((current_time - previous_time).total_seconds() / 60, 1)
     max_allowed_increase = MAX_PLAUSIBLE_INCREASE_PER_15_MIN * (elapsed_minutes / 15)
@@ -183,18 +183,18 @@ def check_plausibility(value, current_timestamp, previous_entry):
 
 
 def check_plausibility_relaxed(value, current_timestamp, last_plausible_entry):
-    """Fallback-Prüfung bei wiederholtem plausible=false mit gleichem Wert.
+    """Fallback check after a repeated plausible=false with the same value.
 
-    Prüft ob der Wert ohne die letzte Stelle (10er-Genauigkeit) gegen den
-    letzten plausiblen Wert ohne letzte Stelle plausibel wäre. Fängt den
-    Rollenzähler-Fehlerfall ab, bei dem ein Misread einer im Übergang
-    befindlichen letzten Stelle einen korrekten Folgewert blockiert
-    (z.B. Misread "052993" ankert sich, korrekte "052992" werden abgelehnt).
+    Checks whether the value without its last digit (precision of 10) would be
+    plausible against the last plausible value without its last digit. Catches
+    the roll counter failure where a misread of a last digit in transition
+    blocks a correct following value
+    (e.g. misread "052993" anchors itself, correct "052992" are rejected).
 
-    Wird nur aufgerufen, wenn:
-    - der vorherige Eintrag plausible=false hat
-    - der vorherige Wert identisch zum aktuellen Wert ist
-    - der normale Check bereits fehlgeschlagen ist
+    Only called when:
+    - the previous entry has plausible=false
+    - the previous value is identical to the current value
+    - the normal check has already failed
     """
     if not last_plausible_entry:
         return False
@@ -205,9 +205,9 @@ def check_plausibility_relaxed(value, current_timestamp, last_plausible_entry):
         "timestamp": last_plausible_entry["timestamp"],
     }
 
-    # check_plausibility erwartet 6-stellige Werte - wir übergeben hier
-    # bewusst 5-stellige, die Längenprüfung schlägt also fehl. Daher
-    # direkt die Kernlogik replizieren ohne Längencheck.
+    # check_plausibility expects 6-digit values - here we deliberately pass
+    # 5-digit ones, so its length check would fail. Hence the core logic is
+    # repeated here without the length check.
     if not truncated_value.isdigit() or not truncated_prev["value_raw"].isdigit():
         return False
 
@@ -254,7 +254,7 @@ def write_entry(timestamp, entry_dir, image_raw, value, plausible, previous_entr
 def git_commit_and_push(timestamp, entry_dir):
     subprocess.run(["git", "add", entry_dir], cwd=DATA_REPO_DIR, check=True)
     subprocess.run(
-        ["git", "commit", "-m", f"Messung {timestamp}"],
+        ["git", "commit", "-m", f"Measurement {timestamp}"],
         cwd=DATA_REPO_DIR, check=True
     )
     subprocess.run(["git", "push"], cwd=DATA_REPO_DIR, check=True)
@@ -265,10 +265,10 @@ if __name__ == "__main__":
     folder_timestamp = format_folder_timestamp(now)
     entry_timestamp = format_entry_timestamp(now)
 
-    # Reihenfolge wichtig: previous_entry ermitteln, BEVOR entry_dir
-    # angelegt wird (siehe Kommentar in get_previous_entry()).
-    previous_entry = get_previous_entry()          # für Hash-Chain (lückenlos)
-    last_plausible_entry = get_last_plausible_entry()  # für Wertevergleich
+    # Order matters: find previous_entry BEFORE entry_dir is created
+    # (see the comment in get_previous_entry()).
+    previous_entry = get_previous_entry()          # for the hash chain (no gaps)
+    last_plausible_entry = get_last_plausible_entry()  # for the value comparison
 
     entry_dir = os.path.join(DATA_DIR, folder_timestamp)
     os.makedirs(entry_dir, exist_ok=True)
@@ -277,7 +277,7 @@ if __name__ == "__main__":
     for attempt in range(1, MAX_ATTEMPTS + 1):
         image_raw, value = take_photo(entry_dir)
         plausible = check_plausibility(value, entry_timestamp, last_plausible_entry)
-        print(f"Versuch {attempt}: Wert={value} plausibel={plausible}")
+        print(f"Attempt {attempt}: value={value} plausible={plausible}")
 
         if plausible:
             break
@@ -289,10 +289,10 @@ if __name__ == "__main__":
             if check_plausibility_relaxed(value, entry_timestamp, last_plausible_entry):
                 plausible = True
                 note = "relaxed_truncation"
-                print(f"Relaxed-Check greift: {value} akzeptiert (note: relaxed_truncation)")
+                print(f"Relaxed check applies: {value} accepted (note: relaxed_truncation)")
 
     entry_file = write_entry(entry_timestamp, entry_dir, image_raw, value, plausible, previous_entry, note)
     git_commit_and_push(entry_timestamp, entry_dir)
 
-    print(f"Zählerstand: {value} (plausibel: {plausible}{f', note: {note}' if note else ''})")
-    print(f"Committed und gepusht: {entry_timestamp}")
+    print(f"Meter reading: {value} (plausible: {plausible}{f', note: {note}' if note else ''})")
+    print(f"Committed and pushed: {entry_timestamp}")

@@ -1,39 +1,51 @@
 #!/usr/bin/env python3
 """
-Viertelstunden-Konsolidierung: aus dem Ring-Puffer einen autorisierten
-Wh-Integer + Foto + entry.json + commit/push erzeugen.
+Quarter-hour consolidation: turn the ring buffer into one authoritative
+Wh integer + photo + entry.json, then commit and push.
 
-Implementiert den korrigierten Algorithmus aus plan-consolidate-ergaenzung.md
-(ersetzt die ursprüngliche D2/D5-Klassifikation und Hash-Chain vollständig):
+How the value is found:
 
-  - Carry bestimmt die Block/Tail-Grenze, nicht eine Mehrheits-Klassifikation
-    vorab (Abschnitt 1). Der Tail startet immer zweistellig [d6, Z], weil ein
-    Z-Überlauf nur gemeinsam mit d6 beurteilbar ist - als gemeinsame Zahl
-    behandelt, erzwingt das automatisch den "joint mit d6"-Check.
-  - Kipp-Regel / Treppe (Abschnitt 2): legale Nachfolger hängen sich sofort
-    ein; Widersprüche brauchen drei monotone Bestätiger, um den Anker
-    rückwirkend zu kippen - notfalls bis vor die Saat (Fix A). Eine
-    Bestätigung der Historie setzt laufende Widersprüche nur zurück, wenn sie
-    mindestens so sicher gelesen ist wie der sicherste davon. Schützt gegen
-    den +1-Ratchet-Fehler und gegen eine falsche Saat.
-  - Schritt-Limit pro Frame aus MAX_POWER_W, nicht aus dem 15-Minuten-Limit
-    (Abschnitt 3).
-  - Leeres Z am Grenzframe: einstufige Rekonstruktion über gevotetes D6
-    gegen den letzten "both-good"-Anker (Abschnitt 5).
-  - Hash-Modell B1 (Abschnitt 6): kein entry_hash/prev_hash mehr, Git trägt
-    die Integrität. Nur image_hash bleibt als unveränderlicher Anker.
-  - Jüngster Eintrag ist überschreibbar (Abschnitt 7): der Ring-Puffer
-    spannt über zwei Fenster, sodass ein Grenz-Spike im nächsten Lauf durch
-    inzwischen vorliegende Folgeframes korrigiert werden kann.
+  - Carry-first: the carry decides where block and tail meet, not a majority
+    vote made up front. The tail always starts with two digits [d6, Z]: a Z
+    overflow can only be judged together with d6. Treating both as one
+    number enforces that automatically.
+  - Staircase with kipp rule: legal successors are mounted right away;
+    contradictions need three monotone confirmations to kipp (roll back) the
+    tail anchor, if necessary back past the seed. A confirmation of the
+    history only resets running contradictions when it was read at least as
+    surely as the surest of them. This protects against the +1 ratchet error
+    and against a wrong seed.
+  - Step limit per frame from MAX_POWER_W, not from the 15-minute limit.
+  - Empty Z at the boundary frame: one-level reconstruction from the d6 of
+    the boundary frame against the last tail anchor.
+  - Git carries the integrity: no entry_hash/prev_hash. Only image_hash stays,
+    as the fixed link between entry and photo.
+  - The newest entry can be overwritten: the ring buffer spans two windows,
+    so a spike at the boundary can be corrected in the next run by the
+    frames that have arrived since.
 
-Alles rechnet durchgehend in Wh und ist unabhängig vom Reader: jede Box
-liefert {"value": float | None, "conf": int}. Der Tail ist eine Wh-Zahl inkl.
-Z (Z × 100, auf 10 Wh gerundet), Periode 1000 × 10^(d-Stellen im Tail). Die
-ganze Ziffer einer d-Stelle: den Überhang von Z über die 9 abziehen, solange
-ein Übertrag läuft, dann runden (_frame_digits). Für Tesseract (ganze
-Zahlen) ist das reines Runden.
+Everything is computed in Wh and independent of the reader: every box gives
+{"value": float | None, "conf": int}. The tail is one Wh number including Z
+(Z × 100, rounded to 10 Wh), period 1000 × 10^(d digits in the tail). Whole
+d digits: subtract the overhang of Z over 9 while a carry is running, then
+round (_frame_digits). For Tesseract (whole numbers) this is plain rounding.
 
-Aufruf via cron:
+Terms:
+  block        digits left of the tail, voted over all frames
+  tail         digits right of the block that move in the window, as one Wh number
+  staircase    the sequence of tail values that were accepted (mounted)
+  mounted      accepted into the staircase
+  tail anchor  the last mounted tail value; the next frame is compared to it
+  seed         the first mounted tail value of a run
+  gate 1       a frame counts only if every tail digit is recognized with
+               conf >= gate_min_conf
+  gate 2       case A: legal successor of the tail anchor -> mounted;
+               case B: contradiction -> collected as candidate
+  kipp         (German "kippen", to tip over) roll the staircase back once
+               enough candidates agree among themselves
+  boundary     the quarter-hour mark; the boundary frame is frames[-1]
+
+Run via cron:
   0,15,30,45 * * * *  /usr/bin/python3 /home/jonny/stromzaehler-pi/consolidate.py
 """
 import hashlib
@@ -47,9 +59,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-# tick (Kamera/GPIO) wird erst in consolidate() bzw. __main__ importiert, damit
-# der reine Kern compute_value() auch ohne Pi-Hardware importierbar ist
-# (Replay auf dem Mac).
+# tick (camera/GPIO) is imported only in consolidate() and __main__, so the
+# pure core compute_value() can be imported without Pi hardware (replay on
+# the Mac).
 from config import (
     DATA_REPO_DIR,
     RING_BUFFER_PATH,
@@ -78,94 +90,95 @@ log = logging.getLogger(__name__)
 
 DATA_DIR = os.path.join(DATA_REPO_DIR, "data")
 
-# Timestamp-Formate (konsistent mit tick.py)
-_FOLDER_FMT   = "%Y%m%dT%H%M%S"        # Ordnername
+# Timestamp formats (consistent with tick.py)
+_FOLDER_FMT   = "%Y%m%dT%H%M%S"        # folder name
 _ENTRY_FMT    = "%Y-%m-%dT%H:%M:%S"    # entry.json "timestamp"
-_FRAME_T_FMT  = "%Y-%m-%dT%H:%M:%S"    # Frame "t" (wie tick.py schreibt)
+_FRAME_T_FMT  = "%Y-%m-%dT%H:%M:%S"    # frame "t" (as tick.py writes it)
 
-# Stellen-Reihenfolge, wie sie in den Frames vorliegt (links -> rechts)
+# Digit order as in the frames (left -> right)
 BOX_NAMES = ["d1", "d2", "d3", "d4", "d5", "d6", "Z"]
 
-# Reihenfolge, in der der Tail nach links erweitert wird, falls der Carry
-# über eine zweistellige [d6,Z]-Trajektorie hinausläuft (Kaskaden-Fall).
+# Order in which the tail is widened to the left when the carry runs past
+# the two-digit [d6, Z] trajectory (cascade).
 TAIL_WIDEN_ORDER = ["d5", "d4", "d3", "d2", "d1"]
 
-# Stellenwert der d-Stellen in Wh (d6 = ganze kWh). Z hat keinen festen
-# Stellenwert, sondern geht als Wh-Zahl ein (_z_wh).
+# Place value of the d digits in Wh (d6 = whole kWh). Z has no fixed place
+# value; it enters as a Wh number (_z_wh).
 PLACE_WH = {"d1": 10 ** 8, "d2": 10 ** 7, "d3": 10 ** 6,
             "d4": 10 ** 5, "d5": 10 ** 4, "d6": 10 ** 3}
 
 
 # ---------------------------------------------------------------------------
-# Lesungen -> Ziffern / Wh
+# Reads -> digits / Wh
 # ---------------------------------------------------------------------------
 
 def _read(frame: dict, name: str) -> tuple:
-    """(value, conf) einer Box im Frame; (None, 0) wenn sie fehlt."""
+    """(value, conf) of one box in the frame; (None, 0) if it is missing."""
     r = frame["reads"].get(name) or {}
     return r.get("value"), r.get("conf", 0)
 
 
 def _round_half_up(x: float) -> int:
-    """Kaufmännisch runden (Pythons round() rundet 6.5 auf 6)."""
+    """Round half up (Python's round() rounds 6.5 to 6)."""
     return math.floor(x + 0.5)
 
 
 def _z_wh(value: float) -> int:
-    """Z-Wert -> Wh, auf 10 Wh gerundet, Bereich 0 ... 1000.
-    Kein mod: Z = 9,97 ergibt 1000 Wh. Zusammen mit d6 aus _frame_digits
-    (d6 = 6,97 -> round(6,97 - 0,97) = 6) ergibt das den richtigen Tail-Wert
+    """Z value -> Wh, rounded to 10 Wh, range 0 ... 1000.
+    No mod: Z = 9.97 gives 1000 Wh. Together with d6 from _frame_digits
+    (d6 = 6.97 -> round(6.97 - 0.97) = 6) this gives the right tail value
     6000 + 1000 = 7000."""
     return _round_half_up(value * 10) * 10
 
 
 def _tail_period(tail_names: list) -> int:
-    """Periode des Tails in Wh: 1000 × 10^(Anzahl d-Stellen), also
-    10 000 Wh für [d6, Z]."""
+    """Period of the tail in Wh: 1000 × 10^(number of d digits), so
+    10 000 Wh for [d6, Z]."""
     return 10 ** (len(tail_names) + 2)
 
 
 def _frame_digits(frame: dict) -> dict:
     """
-    Ganze Ziffern d1..d6 eines Frames.
+    Whole digits d1..d6 of a frame.
 
-    Mechanik des Rollenzählwerks: Eine Rolle dreht nur, während die Rolle
-    rechts daneben von ihrer 9 auf die 0 dreht, und dann im Gleichschritt
-    mit ihr. Ein Übertrag läuft deshalb immer von Z aus: d6 dreht, während
-    Z von 9 auf 0 geht; d5 nur, wenn zusätzlich d6 auf der 9 steht, usw.
-    Alle Rollen, die gerade mitdrehen, stehen um denselben Betrag über ihrer
-    ganzen Ziffer: um den Überhang von Z über die 9.
+    Mechanics of the roll counter: a roll turns only while the roll to its
+    right turns from its 9 to 0, and then in step with it. A carry therefore
+    always starts at Z: d6 turns while Z goes from 9 to 0; d5 only if d6 also
+    stands on 9, and so on. All rolls that are turning along stand above
+    their whole digit by the same amount: the overhang of Z over 9.
 
-    Regel:
-      überhang = Z - 9, wenn Z > 9, sonst 0
-      für d6, d5, ..., d1:
-          ziffer = round(wert - überhang) mod 10
-          ist die Ziffer nicht 9, endet der Übertrag: überhang = 0
-          für alle Stellen weiter links (sie stehen)
+    Rule:
+      overhang = Z - 9 if Z > 9, else 0
+      for d6, d5, ..., d1:
+          digit = round(value - overhang) mod 10
+          if the digit is not 9, the carry ends here: overhang = 0
+          for all digits further left (they stand still)
 
-    Den Überhang abziehen und dann runden verträgt ±0,5 Lesefehler pro Rolle.
+    Subtracting the overhang and then rounding tolerates a read error of
+    ±0.5 per roll.
 
-    Beispiele:
-      Z = 9,05, d6 = 9,98 (steht eigentlich bei 0,05), d5 = 8,0039:
-        d6 = round(9,98 - 0,05) = 10 -> 0. Nicht 9, also endet der Übertrag:
-        d5 = round(8,0039) = 8. Abrunden statt Überhang abziehen ergäbe d6 = 9.
-      Kaskade 0536699 -> 0536700, Z = 9,77, d6 = 9,86, d5 = 6,64:
-        d6 = round(9,86 - 0,77) = 9, Übertrag läuft weiter;
-        d5 = round(6,64 - 0,77) = 6, endet; d4 und weiter links werden gerundet.
+    Examples:
+      Z = 9.05, d6 = 9.98 (actually stands at 0.05), d5 = 8.0039:
+        d6 = round(9.98 - 0.05) = 10 -> 0. Not 9, so the carry ends:
+        d5 = round(8.0039) = 8. Rounding down instead of subtracting the
+        overhang would give d6 = 9.
+      Cascade 0536699 -> 0536700, Z = 9.77, d6 = 9.86, d5 = 6.64:
+        d6 = round(9.86 - 0.77) = 9, the carry continues;
+        d5 = round(6.64 - 0.77) = 6, it ends; d4 and further left are rounded.
 
-    Die 9 ist die Ziffer, von der aus eine Rolle die nächste mitnimmt, kein
-    Schwellwert. An serie-20261115 gemessen (Median von d6 über seiner ganzen
-    Ziffer, je nach Z): d6 bleibt bis Z ≈ 9,1 stehen, holt bis Z ≈ 9,4 auf
-    und läuft dann im Gleichschritt mit Z. Die Abweichung (≤ 0,1) liegt weit
-    innerhalb der ±0,5, die das Runden verträgt.
+    The 9 is the digit from which a roll takes the next one along, not a
+    threshold. Measured on serie-20261115 (median of d6 above its whole
+    digit, by Z): d6 stands still up to Z ≈ 9.1, catches up by Z ≈ 9.4 and
+    then turns in step with Z. The deviation (≤ 0.1) is well within the
+    ±0.5 that rounding tolerates.
 
-    Nicht erkannte Stelle (value None): Ziffer None, und links davon wird
-    ohne Überhang gerundet (angenommen: der Übertrag endet hier). Für den
-    Tail ist das folgenlos, Tor 1 verwirft solche Frames ohnehin.
-    Tesseract liefert ganze Zahlen und Z <= 9: der Überhang ist immer 0,
-    die Regel ist dann reines Runden.
+    Digit not recognized (value None): digit None, and further left is
+    rounded without overhang (assumed: the carry ends here). For the tail
+    this has no effect, gate 1 drops such frames anyway.
+    Tesseract gives whole numbers and Z <= 9: the overhang is always 0 and
+    the rule is plain rounding.
 
-    Rückgabe: {name: (ziffer | None, conf)} für d1..d6.
+    Returns: {name: (digit | None, conf)} for d1..d6.
     """
     digits = {}
     z, _ = _read(frame, "Z")
@@ -179,18 +192,18 @@ def _frame_digits(frame: dict) -> dict:
         digit = _round_half_up(value - overhang) % 10
         digits[name] = (digit, conf)
         if digit != 9:
-            overhang = 0.0                          # Übertrag endet hier
+            overhang = 0.0                          # the carry ends here
     return digits
 
 
 def _frame_digit(frame: dict, name: str) -> tuple:
-    """(ganze Ziffer, conf) einer d-Stelle in diesem Frame; (None, conf),
-    wenn die Box nicht erkannt ist. Siehe _frame_digits."""
+    """(whole digit, conf) of one d digit in this frame; (None, conf) if the
+    box is not recognized. See _frame_digits."""
     return _frame_digits(frame)[name]
 
 
 # ---------------------------------------------------------------------------
-# Timestamp-Helfer
+# Timestamp helpers
 # ---------------------------------------------------------------------------
 
 def _fmt_folder(dt: datetime) -> str:
@@ -214,12 +227,12 @@ def _floor_to_quarter(dt: datetime) -> datetime:
 
 
 # ---------------------------------------------------------------------------
-# Puffer lesen
+# Read the buffer
 # ---------------------------------------------------------------------------
 
 def _load_frames() -> list:
-    """Lädt den vollständigen Ring-Puffer (bis RING_BUFFER_SIZE Frames,
-    spannt über ~2 Fenster - wichtig für die Überschreib-Logik in Abschnitt 7)."""
+    """Loads the whole ring buffer (up to RING_BUFFER_SIZE frames). It spans
+    about two windows, which the overwriting of the previous entry needs."""
     if not os.path.isfile(RING_BUFFER_PATH):
         return []
     with open(RING_BUFFER_PATH, encoding="utf-8") as f:
@@ -227,13 +240,13 @@ def _load_frames() -> list:
 
 
 # ---------------------------------------------------------------------------
-# Konfidenzgewichtete Mehrheit (für Block-Stellen)
+# Confidence-weighted majority (for block digits)
 # ---------------------------------------------------------------------------
 
 def _weighted_vote(readings: list) -> tuple:
     """
-    readings: Liste von (ziffer, konfidenz). None-Ziffern werden ignoriert.
-    Gibt (gewinner_ziffer, gesamtgewicht) zurück, (None, 0) falls nichts Gültiges da ist.
+    readings: list of (digit, confidence). None digits are ignored.
+    Returns (winning digit, total weight), (None, 0) if nothing valid is there.
     """
     weights = {}
     for digit, conf in readings:
@@ -246,8 +259,8 @@ def _weighted_vote(readings: list) -> tuple:
 
 
 def _vote_block(frames: list, block_names: list) -> dict:
-    """Für jede Block-Stelle konfidenzgewichtete Mehrheit über alle Frames,
-    über die ganzen Ziffern aus _frame_digits."""
+    """For each block digit the confidence-weighted majority over all frames,
+    over the whole digits from _frame_digits."""
     result = {}
     for name in block_names:
         readings = [_frame_digit(frame, name) for frame in frames]
@@ -257,43 +270,43 @@ def _vote_block(frames: list, block_names: list) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Schritt-Limit (Abschnitt 3): Magnitude-Bound aus MAX_POWER_W, nicht Ordnung
+# Step limit: a bound on magnitude from MAX_POWER_W, not on order
 # ---------------------------------------------------------------------------
 
 def _step_limit_wh(elapsed_min: float, max_power_w: int) -> int:
     """
-    Größter erlaubter Schritt in Wh: ceil(MAX_POWER_W * elapsed_min / 60),
-    mit 1-Minuten-Floor (10000 W -> 167 Wh pro Minute).
-    Der Floor ist der Guard gegen Δt<=0 bei NTP-Rückwärtssprüngen - die
-    Reihenfolge bleibt davon unberührt, nur wie weit ein Schritt springen darf.
+    Largest allowed step in Wh: ceil(MAX_POWER_W * elapsed_min / 60), with a
+    1-minute floor (10000 W -> 167 Wh per minute).
+    The floor guards against Δt <= 0 after NTP jumps back in time. The order
+    of the frames is not affected, only how far one step may jump.
     """
     elapsed_min = max(elapsed_min, 1)
     return max(1, math.ceil(max_power_w * elapsed_min / 60))
 
 
-# Rückschritte unter einer halben Z-Ziffer (100 Wh) sind Lese-Rauschen des
-# stufenlosen Z-Werts (an serie-20261115 gemessen: bis 40 Wh, in rund 8 % der
-# Schritte). Echte Fehllesungen sind mindestens eine Z-Ziffer und bleiben
-# Widersprüche für die Kipp-Regel. Tesseract liefert nur ganze Z-Ziffern, für
-# Tesseract wirkt die Toleranz also nie.
+# Steps back of less than half a Z digit (100 Wh) are read noise of the
+# continuous Z value (measured on serie-20261115: up to 40 Wh, in about 8 % of
+# the steps). Real misreads are at least one Z digit and stay contradictions
+# for the kipp rule. Tesseract gives whole Z digits only, so for Tesseract the
+# tolerance never applies.
 NOISE_BACK_WH = 50
 
 
 def _legal_step(prev_val: int, val: int, elapsed_min: float, period: int,
                 max_power_w: int):
     """
-    Ist val ein legaler Nachfolger von prev_val (beide Tail-Wh mod period)?
-    Einzige Stelle, die das entscheidet: Treppe, Kandidaten-Treppe und
-    Rücksetzpunkt der Kipp-Regel nutzen dieselbe Regel.
+    Is val a legal successor of prev_val (both tail Wh mod period)?
+    The only place that decides this: the staircase, the candidates'
+    staircase and the rollback base of the kipp rule all use the same rule.
 
-    Rückgabe (schritt_wh, anker_wert) oder None (Widerspruch):
-      rückwärts um weniger als NOISE_BACK_WH -> (0, prev_val): Rauschen,
-          bestätigt den Anker, der Anker bleibt auf seinem Wert (sonst folgte
-          die Treppe dem Rauschen nach unten)
-      vorwärts bis zum Schritt-Limit, mod-Wrap eingeschlossen -> (diff, val)
-    Der Rückschritt wird zuerst geprüft: nach sehr langer Pause (Limit fast
-    eine ganze Periode) ist ein kleiner Rückschritt plausibler als ein
-    Vorwärtsschritt um fast die ganze Periode.
+    Returns (step_wh, tail_anchor) or None (contradiction):
+      back by less than NOISE_BACK_WH -> (0, prev_val): noise, confirms the
+          tail anchor, which keeps its value (otherwise the staircase would
+          follow the noise downwards)
+      forward up to the step limit, mod wrap included -> (diff, val)
+    The step back is checked first: after a very long pause (limit almost a
+    whole period) a small step back is more plausible than a step forward by
+    almost the whole period.
     """
     diff = (val - prev_val) % period
     if 0 < period - diff < NOISE_BACK_WH:
@@ -304,15 +317,15 @@ def _legal_step(prev_val: int, val: int, elapsed_min: float, period: int,
 
 
 # ---------------------------------------------------------------------------
-# Tail-Wert pro Frame
+# Tail value per frame
 # ---------------------------------------------------------------------------
 
 def _frame_tail_value(frame: dict, tail_names: list):
     """
-    Tail eines Frames als Wh-Zahl mod Periode, z.B. [d6, Z]:
-    d6 × 1000 + Z_Wh, bei Kaskade kommt d5 × 10 000 dazu usw.
-    Gibt (wh, min_konfidenz) zurück, oder (None, None) wenn irgendeine
-    Tail-Stelle in diesem Frame nicht erkannt ist (Tor 1, Teil "value").
+    Tail of a frame as a Wh number mod period, e.g. [d6, Z]:
+    d6 × 1000 + Z_Wh; in a cascade d5 × 10 000 is added, and so on.
+    Returns (wh, min confidence), or (None, None) if any tail digit is not
+    recognized in this frame (gate 1, the "value" part).
     """
     wh, confs = 0, []
     for name in tail_names:
@@ -331,12 +344,13 @@ def _frame_tail_value(frame: dict, tail_names: list):
 
 
 # ---------------------------------------------------------------------------
-# Kipp-Regel: revidierbare Treppe über die Tail-Trajektorie (Abschnitt 2)
+# Kipp rule: a staircase over the tail trajectory that can be rolled back
 # ---------------------------------------------------------------------------
 
 def _candidates_form_staircase(candidates: list, period: int, max_power_w: int) -> bool:
-    """Prüft ob die gesammelten Widerspruchs-Kandidaten untereinander selbst
-    eine konsistente, monotone Mini-Treppe bilden (sonst: Rauschen, kippt nichts)."""
+    """Checks whether the collected contradicting candidates form a
+    consistent, monotone mini staircase among themselves (otherwise it is
+    noise and nothing is kipped)."""
     prev_val, prev_t = None, None
     for _idx, val, _conf, t in candidates:
         if prev_val is not None:
@@ -352,14 +366,14 @@ def _candidates_form_staircase(candidates: list, period: int, max_power_w: int) 
 def _find_rollback_base(history: list, first_candidate: tuple, period: int,
                          max_power_w: int):
     """
-    Sucht rückwärts in der Mount-Historie den jüngsten Punkt, von dem aus der
-    erste Kandidat ein legaler Vorwärtsschritt wäre. Das ist der Punkt, auf
-    den der Anker zurückgesetzt wird - alles danach (der Spike) war der Irrtum
-    und wird verworfen, statt fälschlich als riesiger Vorwärts-Wrap vom Spike
-    aus weitergerechnet zu werden.
+    Searches the mount history backwards for the most recent point from which
+    the first candidate would be a legal step. The tail anchor is reset to
+    that point: everything after it (the spike) was the mistake and is
+    dropped, instead of wrongly being carried on from the spike as a huge
+    forward wrap.
 
-    None = kein Punkt passt, schon die Saat war falsch (-> Fix A im Aufrufer:
-    ganze Historie verwerfen).
+    None = no point fits, the seed itself was wrong (the caller then drops
+    the whole history).
     """
     _cidx, cval, _cconf, ct = first_candidate
     for pos in range(len(history) - 1, -1, -1):
@@ -375,24 +389,24 @@ def _find_rollback_base(history: list, first_candidate: tuple, period: int,
 def _try_kipp(history: list, candidates: list, kipp_after: int,
               period: int, max_power_w: int, relative_confidence: bool = False):
     """
-    Prüft, ob die gesammelten Widersprüche die Historie kippen dürfen.
+    Checks whether the collected contradictions may kipp the history.
 
-    Regel: die letzten kipp_after Kandidaten müssen untereinander eine
-    Treppe bilden. Rücksetzpunkt = jüngster Punkt der Historie, an den sie
-    legal anschließen; gibt es keinen, war schon die Saat falsch und die
-    ganze Historie wird verworfen (Fix A).
+    Rule: the last kipp_after candidates must form a staircase among
+    themselves. Rollback base = the most recent point of the history they
+    connect to legally; if there is none, the seed itself was wrong and the
+    whole history is dropped.
 
-    Mit relative_confidence (experimentell) zählen nur "starke" Kandidaten:
-    conf >= höchste Konfidenz der Historie, die beim Kippen verworfen würde
-    ("ein Gegenbeweis muss mindestens so sicher sein wie das, was er
-    verwirft"). Schwächere Kandidaten dazwischen werden übersprungen, brechen
-    die Folge aber nicht ab. Die Hürde hängt vom Rücksetzpunkt ab und der vom
-    ersten gewählten Kandidaten - daher iterativ: Hürde bestimmen, schwächere
-    Kandidaten aussortieren, erneut prüfen. Die Auswahl schrumpft dabei nur,
-    die Schleife endet also. Ohne relative_confidence ist die Hürde 0.
+    With relative_confidence (experimental) only "strong" candidates count:
+    conf >= the highest confidence in the history that the kipp would drop
+    ("counter-evidence must be at least as sure as what it drops"). Weaker
+    candidates in between are skipped but don't break the sequence. The bar
+    depends on the rollback base, and that on the first chosen candidate -
+    hence iterative: find the bar, drop weaker candidates, check again. The
+    selection only shrinks, so the loop ends. Without relative_confidence
+    the bar is 0.
 
-    Rückgabe: (neue_historie, fix_a) nach dem Kippen, oder None (nicht
-    gekippt). fix_a = True, wenn die ganze Historie verworfen wurde.
+    Returns: (new_history, wrong_seed) after a kipp, or None (no kipp).
+    wrong_seed = True if the whole history was dropped.
     """
     strong = list(candidates)
     while len(strong) >= kipp_after:
@@ -406,9 +420,9 @@ def _try_kipp(history: list, candidates: list, kipp_after: int,
         required_conf = max((h[4] for h in discarded), default=0) if relative_confidence else 0
 
         if all(conf >= required_conf for _i, _v, conf, _t in recent):
-            # Kippen. Fix A: passt kein Punkt der Historie (base_pos None),
-            # wird die ganze Historie verworfen und der erste Kandidat zur
-            # neuen Saat.
+            # Kipp. If no point of the history fits (base_pos None), the
+            # whole history is dropped and the first candidate becomes the
+            # new seed.
             new_history = list(kept)
             for cidx, cval, cconf, ct in recent:
                 if not new_history:
@@ -418,9 +432,9 @@ def _try_kipp(history: list, candidates: list, kipp_after: int,
                 # legal by construction: base -> first candidate checked by
                 # _find_rollback_base, candidates among themselves by
                 # _candidates_form_staircase
-                step, anchor = _legal_step(lv, cval, (ct - lt).total_seconds() / 60,
-                                           period, max_power_w)
-                new_history.append((cidx, anchor, la + step, ct, cconf))
+                step, tail_anchor = _legal_step(lv, cval, (ct - lt).total_seconds() / 60,
+                                                period, max_power_w)
+                new_history.append((cidx, tail_anchor, la + step, ct, cconf))
             return new_history, base_pos is None
 
         narrowed = [c for c in strong if c[2] >= required_conf]
@@ -435,64 +449,63 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
                             max_power_w: int, relative_confidence: bool = False,
                             trace: list = None) -> list:
     """
-    Baut die Treppe über die Tail-Trajektorie in Wh (mod _tail_period).
+    Builds the staircase over the tail trajectory in Wh (mod _tail_period).
 
-    Frames werden in Append-Reihenfolge durchlaufen (Index 0 -> Ende = physische
-    Aufnahmereihenfolge, nicht nach 't' sortiert - siehe Ergänzung Abschnitt 4).
+    Frames are walked in append order (index 0 -> end = the physical order of
+    capture, not sorted by 't').
 
-    Pro Frame, zwei Tore:
-      Tor 1 "erkannt": alle Tail-Stellen haben einen value, und die kleinste
-        conf >= gate_min_conf. Sonst -> Frame übersprungen (zählt nirgends mit).
-      Tor 2 "eingehängt":
-        Fall A (legaler Nachfolger nach _legal_step: Schritt <= Limit,
-          mod-Wrap inklusive, oder Rückschritt < NOISE_BACK_WH als Rauschen)
-          -> sofort eingehängt. Die Kandidatenliste wird nur geleert, wenn
-          diese Bestätigung mindestens so sicher gelesen ist wie der
-          sicherste gesammelte Widerspruch - sonst würde eine einzige
-          schwache Fehllesung, die zufällig zu einer falschen Historie passt,
-          eine laufende Korrektur zurücksetzen.
-        Fall B (Widerspruch) -> als Kandidat gesammelt. Gekippt wird, wenn
-          die letzten kipp_after Kandidaten eine monotone Mini-Treppe
-          bilden (s. _try_kipp; optional nur "starke" Kandidaten, siehe
-          KIPP_RELATIVE_CONFIDENCE). Die Mount-Historie wird dann auf den letzten
-          passenden Punkt ZURÜCKGESETZT (der Spike fällt komplett raus, statt
-          als Vorwärts-Wrap mitgerechnet zu werden), und die Kandidaten werden
-          ab dort neu eingehängt. Passt kein Punkt, war schon die Saat falsch:
-          die Historie wird ganz verworfen (Fix A).
+    Per frame, two gates:
+      Gate 1 "recognized": every tail digit has a value, and the smallest
+        conf >= gate_min_conf. Otherwise the frame is skipped (counts nowhere).
+      Gate 2 "mounted":
+        Case A (legal successor by _legal_step: step <= limit, mod wrap
+          included, or a step back < NOISE_BACK_WH as noise) -> mounted
+          right away. The candidate list is only cleared if this confirmation
+          was read at least as surely as the surest collected contradiction;
+          otherwise a single weak misread that happens to fit a wrong history
+          would reset a correction in progress.
+        Case B (contradiction) -> collected as candidate. A kipp happens when
+          the last kipp_after candidates form a monotone mini staircase (see
+          _try_kipp; optionally only "strong" candidates, see
+          KIPP_RELATIVE_CONFIDENCE). The mount history is then RESET to the
+          last fitting point (the spike drops out completely instead of being
+          counted as a forward wrap), and the candidates are mounted again
+          from there. If no point fits, the seed itself was wrong and the
+          whole history is dropped.
 
-    Der Anker für den jeweils nächsten Vergleich ist immer der letzte
-    EINGEHÄNGTE Wert (= Ende der Mount-Historie), nie der letzte bloß erkannte.
-    Die Saat (erster solider Read) wird ungeprüft gesetzt - Fix A sorgt
-    dafür, dass auch sie gekippt werden kann.
+    The tail anchor for the next comparison is always the last MOUNTED value
+    (= end of the mount history), never the last merely recognized one.
+    The seed (first solid read) is set unchecked; since a kipp can drop the
+    whole history, the seed can be kipped too.
 
-    Rückgabe: mounted = [(frame_idx, absoluter_wert), ...], aufsteigend nach idx.
-    absoluter_wert ist NICHT auf 'period' begrenzt - Werte >= period zeigen an,
-    dass der Carry über diese Tail-Breite hinausläuft (s. _determine_tail).
+    Returns: mounted = [(frame_idx, absolute_value), ...], ascending by idx.
+    absolute_value is NOT limited to 'period': values >= period show that the
+    carry runs past this tail width (see _determine_tail).
 
-    trace (optional, nur Diagnose): wird pro Frame um einen Eintrag ergänzt,
-      {"idx", "step"} mit step "skip" (Tor 1 nicht passiert), "seed", "A", "B";
-      beim Kippen zusätzlich {"idx", "step": "kipp", "discarded": [idx, ...],
-      "mounted": [idx, ...], "fix_a": bool} - verworfene bzw. durch das
-      Kippen neu eingehängte Frames. Ändert nichts am Ergebnis.
+    trace (optional, diagnostics only): one entry per frame,
+      {"idx", "step"} with step "skip" (gate 1 failed), "seed", "A", "B";
+      on a kipp additionally {"idx", "step": "kipp", "discarded": [idx, ...],
+      "mounted": [idx, ...], "wrong_seed": bool} - frames dropped and frames
+      newly mounted by the kipp. Does not change the result.
     """
     def note(**entry):
         if trace is not None:
             trace.append(entry)
 
     period = _tail_period(tail_names)
-    history = []  # [(frame_idx, value_mod_period, absoluter_wert, t, conf), ...]
+    history = []  # [(frame_idx, value_mod_period, absolute_value, t, conf), ...]
     candidates = []  # [(frame_idx, value_mod_period, conf, t), ...]
 
     for idx, frame in enumerate(frames):
         value, conf = _frame_tail_value(frame, tail_names)
         if value is None or conf < gate_min_conf:
             note(idx=idx, step="skip")
-            continue  # Tor 1 nicht passiert
+            continue  # gate 1 failed
 
         t = _parse_frame_t(frame["t"])
 
         if not history:
-            # Erster solider Read = Saat, wird gesetzt, nicht geprüft.
+            # First solid read = seed, set without a check.
             history.append((idx, value, value, t, conf))
             candidates = []
             note(idx=idx, step="seed")
@@ -503,27 +516,27 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
         step = _legal_step(a_val, value, elapsed_min, period, max_power_w)
 
         if step is not None:
-            # Fall A: legaler Nachfolger (auch bei Wrap, z.B. Z 980 -> 20 Wh
-            # mit d6 + 1 ergibt diff = 40, weil d6 Teil der gemeinsamen Zahl
-            # ist - "joint mit d6" automatisch erzwungen; ohne d6-Tick wäre
-            # diff riesig und würde unten landen). Ein kleiner Rückschritt
-            # (Rauschen) bestätigt den Anker: Schritt 0, Anker bleibt.
-            diff, anchor = step
-            history.append((idx, anchor, a_abs + diff, t, conf))
+            # Case A: legal successor (also across a wrap, e.g. Z 980 -> 20 Wh
+            # with d6 + 1 gives diff = 40, because d6 is part of the joint
+            # number - this enforces "joint with d6" automatically; without a
+            # d6 tick the diff would be huge and end up below). A small step
+            # back (noise) confirms the tail anchor: step 0, anchor unchanged.
+            diff, tail_anchor = step
+            history.append((idx, tail_anchor, a_abs + diff, t, conf))
             note(idx=idx, step="A")
             if candidates and conf >= max(c[2] for c in candidates):
                 candidates = []
         else:
-            # Fall B: Widerspruch -> Kandidat sammeln, Historie bleibt vorerst stehen.
+            # Case B: contradiction -> collect as candidate, history stays for now.
             candidates.append((idx, value, conf, t))
             note(idx=idx, step="B")
             kipped = _try_kipp(history, candidates, kipp_after, period,
                                max_power_w, relative_confidence)
             if kipped is not None:
-                new_history, fix_a = kipped
+                new_history, wrong_seed = kipped
                 old_idx = {h[0] for h in history}
                 kept = {h[0] for h in new_history}
-                note(idx=idx, step="kipp", fix_a=fix_a,
+                note(idx=idx, step="kipp", wrong_seed=wrong_seed,
                      discarded=[h[0] for h in history if h[0] not in kept],
                      mounted=[h[0] for h in new_history if h[0] not in old_idx])
                 history = new_history
@@ -535,14 +548,13 @@ def _unroll_tail_staircase(frames: list, tail_names: list,
 def _determine_tail(frames: list, gate_min_conf: int, kipp_after: int,
                      max_power_w: int, relative_confidence: bool = False):
     """
-    Findet die minimale Tail-Breite, die den beobachteten Carry vollständig
-    trägt (Abschnitt 1). Startet immer zweistellig [d6, Z] - Z lässt sich nie
-    allein validieren, ein Überlauf braucht d6 als Mitleser. Erweitert
-    iterativ nach links (d5, d4, ...), solange der Carry über die aktuelle
-    Breite hinausläuft.
+    Finds the smallest tail width that carries the observed carry completely.
+    Always starts with two digits [d6, Z] - Z can never be validated alone,
+    an overflow needs d6 read along with it. Widens to the left step by step
+    (d5, d4, ...) as long as the carry runs past the current width.
 
-    Rückgabe: (tail_names, mounted, period, trace) für die final passende
-    Breite. trace siehe _unroll_tail_staircase (nur Diagnose).
+    Returns: (tail_names, mounted, period, trace) for the final width.
+    trace see _unroll_tail_staircase (diagnostics only).
     """
     tail_names = ["d6", "Z"]
     widen_pool = list(TAIL_WIDEN_ORDER)
@@ -555,31 +567,31 @@ def _determine_tail(frames: list, gate_min_conf: int, kipp_after: int,
             relative_confidence, trace,
         )
         if not mounted:
-            return tail_names, mounted, period, trace  # kein solider Read überhaupt
+            return tail_names, mounted, period, trace  # no solid read at all
 
         carry = mounted[-1][1] // period
         if carry == 0 or not widen_pool:
             return tail_names, mounted, period, trace
 
         log.info(
-            "Carry läuft über Tail %s hinaus (carry=%d) – erweitere nach links.",
+            "Carry runs past tail %s (carry=%d) - widening to the left.",
             tail_names, carry,
         )
         tail_names = [widen_pool.pop(0)] + tail_names
 
 
 # ---------------------------------------------------------------------------
-# Leeres Z am Grenzframe: einstufige Rekonstruktion (Abschnitt 5)
+# Empty Z at the boundary frame: one-level reconstruction
 # ---------------------------------------------------------------------------
 
 def _local_digit_vote(frames: list, name: str, end_idx: int, lookback: int,
                        gate_min_conf: int) -> tuple:
-    """Konfidenzgewichtete Mehrheit der ganzen Ziffer von 'name' über die
-    letzten `lookback` Frames bis end_idx (inklusive). Für 'D6_grenz' wird
-    lookback=1 verwendet (nur der Grenzframe selbst zählt, gegated durch
-    Konfidenz) - ein größeres Fenster würde mit älteren Frames verwässern,
-    falls d6 genau am Grenzframe tickt (alter Wert gewinnt fälschlich die
-    Mehrheit) oder fälschlich auffüllen, wenn der Grenzframe selbst leer ist."""
+    """Confidence-weighted majority of the whole digit of 'name' over the last
+    `lookback` frames up to end_idx (inclusive). For d6 at the boundary,
+    lookback=1 is used (only the boundary frame itself counts, gated by
+    confidence) - a larger window would be diluted by older frames if d6
+    ticks right at the boundary frame (the old value wrongly wins the
+    majority), or would wrongly fill in if the boundary frame itself is empty."""
     start = max(0, end_idx - lookback + 1)
     readings = []
     for frame in frames[start:end_idx + 1]:
@@ -589,86 +601,86 @@ def _local_digit_vote(frames: list, name: str, end_idx: int, lookback: int,
     return _weighted_vote(readings)
 
 
-def _reconstruct_grenz(frames: list, tail_names: list, mounted: list,
-                        gate_min_conf: int):
+def _reconstruct_boundary(frames: list, tail_names: list, mounted: list,
+                          gate_min_conf: int):
     """
-    Einstufige Rekonstruktion: Grenzframe hat kein solides Z, aber evtl. ein
-    solides D6. Anker = letztes Frame, in dem D6 UND Z solide im selben Bild
-    gelesen wurden (= letzter mounted-Punkt, da Mounten genau das voraussetzt).
+    One-level reconstruction: the boundary frame has no solid Z, but maybe a
+    solid d6. Tail anchor = last frame where d6 AND Z were read solidly in the
+    same photo (= last mounted point, since mounting requires exactly that).
 
-    D6_grenz == D6_letzter_Anker     -> Z_Wh = Z_Wh_letzter_Anker  (untere Schranke)
-    D6_grenz == D6_letzter_Anker + 1 -> Z_Wh = 0                   (Überlauf gerade passiert)
-    sonst                            -> nicht rekonstruierbar
+    d6_boundary == d6_anchor     -> Z_Wh = Z_Wh of the anchor   (lower bound)
+    d6_boundary == d6_anchor + 1 -> Z_Wh = 0                    (overflow just happened)
+    otherwise                    -> not reconstructable
 
-    D6_grenz ist die ganze Ziffer aus _frame_digits; da Z am Grenzframe
-    fehlt, wird dabei ohne Überhang gerundet.
+    d6_boundary is the whole digit from _frame_digits; since Z is missing at
+    the boundary frame, it is rounded without overhang.
 
-    Nur für den Standardfall implementiert, in dem der Tail genau [..., d6, Z]
-    ist (immer der Fall, solange kein Kaskaden-Carry weiter nach links lief).
-    Bei einer Kaskade wird hier bewusst NICHT tiefer geraten - lieber eine
-    ehrliche Lücke als eine zweite, gestapelte Annahme (s. Abschnitt 5: die
-    Tiefe der Rekonstruktion ist auf eine Stufe begrenzt, anders als die
-    arithmetische Carry-Propagation in _determine_tail).
+    Only implemented for the standard case where the tail is exactly
+    [..., d6, Z] (always true as long as no cascade carry ran further left).
+    In a cascade this deliberately does NOT guess deeper - an honest gap is
+    better than a second, stacked assumption. The depth of reconstruction is
+    limited to one level, unlike the arithmetic carry propagation in
+    _determine_tail.
 
-    Rückgabe: (tail_wh, note) oder (None, None).
+    Returns: (tail_wh, note) or (None, None).
     """
     if not mounted or len(tail_names) < 2 or tail_names[-2:] != ["d6", "Z"]:
         return None, None
 
-    grenz_idx = len(frames) - 1
+    boundary_idx = len(frames) - 1
     _last_idx, last_abs = mounted[-1]
     tail_l = last_abs % _tail_period(tail_names)
 
     d6_l = (tail_l // PLACE_WH["d6"]) % 10
     z_l = tail_l % PLACE_WH["d6"]
 
-    d6_grenz, _conf = _local_digit_vote(
-        frames, "d6", grenz_idx, lookback=1, gate_min_conf=gate_min_conf,
+    d6_boundary, _conf = _local_digit_vote(
+        frames, "d6", boundary_idx, lookback=1, gate_min_conf=gate_min_conf,
     )
-    if d6_grenz is None:
+    if d6_boundary is None:
         return None, None
 
-    if d6_grenz == d6_l:
+    if d6_boundary == d6_l:
         z_reconstructed = z_l
-    elif d6_grenz == (d6_l + 1) % 10:
+    elif d6_boundary == (d6_l + 1) % 10:
         z_reconstructed = 0
     else:
-        return None, None  # weder stabil noch genau +1 -> nicht rekonstruierbar
+        return None, None  # neither stable nor exactly +1 -> not reconstructable
 
-    # Stellen oberhalb von d6 (falls Tail breiter als 2) unverändert vom
-    # letzten Anker übernehmen - sie waren dort laut Carry=0 nachweislich stabil.
+    # Digits above d6 (if the tail is wider than 2) are taken unchanged from
+    # the tail anchor - with carry 0 they were demonstrably stable there.
     upper_part = tail_l - tail_l % PLACE_WH["d5"]
-    tail_wh = upper_part + d6_grenz * PLACE_WH["d6"] + z_reconstructed
+    tail_wh = upper_part + d6_boundary * PLACE_WH["d6"] + z_reconstructed
     return tail_wh, "z_reconstructed_from_d6"
 
 
-def _resolve_grenz_tail(frames: list, tail_names: list, mounted: list,
-                         gate_min_conf: int):
+def _resolve_boundary_tail(frames: list, tail_names: list, mounted: list,
+                           gate_min_conf: int):
     """
-    Tail-Wert in Wh für den Grenzframe (= frames[-1]).
-    Bevorzugt: Grenzframe wurde selbst in der Treppe eingehängt -> direkt verwenden.
-    Fallback: einstufige D6-Rekonstruktion.
-    Sonst: (None, None) -> kein Entry.
+    Tail value in Wh for the boundary frame (= frames[-1]).
+    Preferred: the boundary frame itself was mounted in the staircase -> use it.
+    Fallback: one-level reconstruction from d6.
+    Otherwise: (None, None) -> no entry.
     """
     if not mounted:
         return None, None
 
-    grenz_idx = len(frames) - 1
+    boundary_idx = len(frames) - 1
     last_idx, last_abs = mounted[-1]
 
-    if last_idx == grenz_idx:
+    if last_idx == boundary_idx:
         return last_abs % _tail_period(tail_names), None
 
-    return _reconstruct_grenz(frames, tail_names, mounted, gate_min_conf)
+    return _reconstruct_boundary(frames, tail_names, mounted, gate_min_conf)
 
 
 # ---------------------------------------------------------------------------
-# Wert zusammensetzen
+# Compose the value
 # ---------------------------------------------------------------------------
 
 def _compose_wh(block: dict, block_names: list, tail_wh):
-    """Block-Ziffern × Stellenwert (d1 = 10⁸ … d5 = 10⁴ Wh) + Tail in Wh.
-    None, wenn eine Block-Stelle keinen Gewinner hat oder der Tail fehlt."""
+    """Block digits × place value (d1 = 10⁸ … d5 = 10⁴ Wh) + tail in Wh.
+    None if a block digit has no winner or the tail is missing."""
     if tail_wh is None:
         return None
     wh = tail_wh
@@ -681,14 +693,14 @@ def _compose_wh(block: dict, block_names: list, tail_wh):
 
 
 # ---------------------------------------------------------------------------
-# Plausibilität (unverändert in der Logik, nur in Wh)
+# Plausibility
 # ---------------------------------------------------------------------------
 
 def _get_previous_entry():
-    """Jüngsten vorhandenen entry.json finden.
-    Rückgabe: (ordnername, entry_dict) oder (None, None).
-    Muss vor os.makedirs() für den neuen Entry-Ordner aufgerufen werden,
-    sonst findet sie den eigenen, gerade erst angelegten leeren Ordner."""
+    """Find the newest existing entry.json.
+    Returns: (folder name, entry dict) or (None, None).
+    Must be called before os.makedirs() for the new entry folder, otherwise it
+    finds its own, just created empty folder."""
     if not os.path.isdir(DATA_DIR):
         return None, None
     for name in sorted(os.listdir(DATA_DIR), reverse=True):
@@ -700,8 +712,8 @@ def _get_previous_entry():
 
 
 def _get_last_plausible_entry():
-    """Forward-Pass über alle Entries; gibt letzten plausiblen zurück
-    (ignoriert das gespeicherte 'plausible'-Feld, wertet nur value_raw/timestamp)."""
+    """Forward pass over all entries; returns the last plausible one
+    (ignores the stored 'plausible' field, looks only at value_raw/timestamp)."""
     if INITIAL_VALUE:
         last = {"value_raw": INITIAL_VALUE, "timestamp": INITIAL_VALUE_TIMESTAMP}
     else:
@@ -729,9 +741,9 @@ def _get_last_plausible_entry():
 
 
 def _check_plausibility(value_raw, current_ts, previous_entry) -> bool:
-    """Prüft ob value_raw (Wh-Integer) gegen den Vorgänger plausibel ist:
-    nicht rückwärts, und höchstens MAX_POWER_W × elapsed_min / 60 Wh mehr
-    (dieselbe Formel wie das Schritt-Limit pro Frame)."""
+    """Checks whether value_raw (Wh integer) is plausible against the previous
+    entry: not backwards, and at most MAX_POWER_W × elapsed_min / 60 Wh more
+    (the same formula as the step limit per frame)."""
     if not isinstance(value_raw, int):
         return False
     if previous_entry is None:
@@ -739,7 +751,7 @@ def _check_plausibility(value_raw, current_ts, previous_entry) -> bool:
 
     prev_raw = previous_entry.get("value_raw")
     if not isinstance(prev_raw, int):
-        return True  # Vorgänger selbst nicht verlässlich, kein Vergleich möglich
+        return True  # previous entry itself not reliable, no comparison possible
 
     try:
         prev_time = _parse_entry(previous_entry["timestamp"])
@@ -754,7 +766,7 @@ def _check_plausibility(value_raw, current_ts, previous_entry) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Schreiben (Hash-Modell B1: kein entry_hash/prev_hash mehr, s. Abschnitt 6)
+# Write (Git carries the integrity: no entry_hash/prev_hash)
 # ---------------------------------------------------------------------------
 
 def _sha256_file(path: str) -> str:
@@ -766,9 +778,9 @@ def _sha256_file(path: str) -> str:
 
 def _write_entry(entry_dir: str, timestamp_str: str, value_wh: int,
                   plausible: bool, note: str = None) -> str:
-    """Schreibt entry.json + verschiebt das Grenzfoto. Git trägt die
-    Integrität, daher kein entry_hash/prev_hash mehr - nur image_hash als
-    unveränderlicher Anker am Foto."""
+    """Writes entry.json and moves the boundary photo. Git carries the
+    integrity, so no entry_hash/prev_hash - only image_hash as the fixed link
+    to the photo."""
     foto_dst = os.path.join(entry_dir, "foto.jpg")
     os.replace(KEEP_PHOTO_PATH, foto_dst)
     image_hash = _sha256_file(foto_dst)
@@ -789,11 +801,11 @@ def _write_entry(entry_dir: str, timestamp_str: str, value_wh: int,
 
 
 # ---------------------------------------------------------------------------
-# Vorherigen Entry ggf. überschreiben (Abschnitt 7)
+# Overwrite the previous entry if needed
 # ---------------------------------------------------------------------------
 
 def _frame_idx_nearest(frames: list, target_dt: datetime):
-    """Index des Frames, dessen 't' am dichtesten an target_dt liegt."""
+    """Index of the frame whose 't' is closest to target_dt."""
     best_idx, best_diff = None, None
     for idx, frame in enumerate(frames):
         t = _parse_frame_t(frame["t"])
@@ -804,9 +816,9 @@ def _frame_idx_nearest(frames: list, target_dt: datetime):
 
 
 def _resolve_tail_at(tail_names: list, mounted: list, target_idx: int):
-    """Tail-Wert in Wh am letzten mounted-Punkt mit idx <= target_idx ablesen.
-    'mounted' ist nach dem vollständigen Walk final - auch rückwirkend
-    gekippte Punkte stecken schon korrekt drin."""
+    """Tail value in Wh at the last mounted point with idx <= target_idx.
+    'mounted' is final after the complete walk - points kipped in
+    retroactively are already in it correctly."""
     period = _tail_period(tail_names)
     candidate = None
     for idx, abs_val in mounted:
@@ -823,14 +835,14 @@ def _maybe_overwrite_previous(frames: list, tail_names: list, mounted: list,
                                block: dict, block_names: list,
                                previous_folder: str, previous_entry: dict):
     """
-    Berechnet den unmittelbar vorherigen Entry mit den jetzt verfügbaren
-    Folgeframes neu (Ringpuffer spannt über zwei Fenster). Nur value_raw und
-    note werden überschrieben; foto.jpg/image_hash bleiben unangetastet -
-    das Foto ist und bleibt der unveränderliche Anker, der Wert eine
-    revidierbare Annotation. Mit Hash-Modell B1 ist das folgenlos, weil keine
-    Entry-Kette bricht; die Git-History selbst ist das Audit-Protokoll.
+    Recomputes the immediately previous entry with the frames now available
+    after it (the ring buffer spans two windows). Only value_raw and note are
+    overwritten; foto.jpg/image_hash stay untouched - the photo is and stays
+    the fixed reference, the value is an annotation that can be revised.
+    Without a hash chain no entry chain breaks; the Git history itself is
+    the audit log.
 
-    Gibt True zurück, wenn tatsächlich überschrieben wurde (für den commit).
+    Returns True if it actually overwrote (for the commit).
     """
     if previous_folder is None or previous_entry is None:
         return False
@@ -854,10 +866,10 @@ def _maybe_overwrite_previous(frames: list, tail_names: list, mounted: list,
 
     old_wh = previous_entry.get("value_raw")
     if new_wh == old_wh:
-        return False  # nichts zu korrigieren
+        return False  # nothing to correct
 
     log.info(
-        "Vorheriger Entry %s wird korrigiert: %s Wh -> %s Wh",
+        "Correcting previous entry %s: %s Wh -> %s Wh",
         previous_entry["timestamp"], old_wh, new_wh,
     )
 
@@ -868,9 +880,9 @@ def _maybe_overwrite_previous(frames: list, tail_names: list, mounted: list,
     updated = dict(previous_entry)
     updated["value_raw"] = new_wh
     updated["note"] = "value_revised"
-    # plausible wird hier bewusst nicht neu bewertet (bräuchte den Vorgänger
-    # DES Vorgängers) - get_last_plausible_entry() bestimmt das beim nächsten
-    # Forward-Pass ohnehin korrekt neu.
+    # plausible is deliberately not re-evaluated here (it would need the
+    # entry before the previous one) - _get_last_plausible_entry() works it
+    # out correctly in its next forward pass anyway.
 
     with open(entry_file, "w") as f:
         json.dump(updated, f, indent=2)
@@ -891,7 +903,7 @@ def _git_commit_push(timestamp_str: str, entry_dir: str,
 
     diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=DATA_REPO_DIR)
     if diff.returncode == 0:
-        log.info("Keine Änderungen zu committen.")
+        log.info("Nothing to commit.")
         return
 
     msg = f"feat: measurement {timestamp_str}"
@@ -902,18 +914,18 @@ def _git_commit_push(timestamp_str: str, entry_dir: str,
 
 
 # ---------------------------------------------------------------------------
-# Reiner Kern: Frames -> Wert (keine Ein-/Ausgabe)
+# Pure core: frames -> value (no input/output)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class ValueResult:
-    """Ergebnis von compute_value().
+    """Result of compute_value().
 
-    wh     : Wh-Integer am Grenzframe, None = kein Entry
-    note   : z.B. "z_reconstructed_from_d6", sonst None
-    reason : warum kein Wert (nur gesetzt, wenn wh None ist)
-    Die übrigen Felder sind Zwischenergebnisse, die das Überschreiben des
-    Vorgänger-Entries (Abschnitt 7) wiederverwendet.
+    wh     : Wh integer at the boundary frame, None = no entry
+    note   : e.g. "z_reconstructed_from_d6", otherwise None
+    reason : why there is no value (only set when wh is None)
+    The other fields are intermediate results that overwriting the previous
+    entry reuses.
     """
     wh: Optional[int] = None
     note: Optional[str] = None
@@ -922,12 +934,12 @@ class ValueResult:
     mounted: list = field(default_factory=list)
     block: dict = field(default_factory=dict)
     block_names: list = field(default_factory=list)
-    trace: list = field(default_factory=list)  # Treppen-Protokoll, nur Diagnose
+    trace: list = field(default_factory=list)  # staircase log, diagnostics only
 
 
 def _frames_reader(frames: list) -> str:
-    """Reader, der die Frames gelesen hat (Feld "reader" im Frame, sonst
-    READER aus config.py)."""
+    """Reader that read the frames (field "reader" in the frame, otherwise
+    READER from config.py)."""
     return (frames[-1].get("reader") if frames else None) or READER
 
 
@@ -938,18 +950,18 @@ def compute_value(frames: list,
                   lookback: int = CONSOLIDATE_LOOKBACK,
                   relative_confidence: bool = KIPP_RELATIVE_CONFIDENCE) -> ValueResult:
     """
-    Wert in Wh am Grenzframe (= frames[-1]) aus dem Puffer berechnen.
+    Compute the value in Wh at the boundary frame (= frames[-1]) from the buffer.
 
-    Reine Funktion: liest keine Dateien, ruft keine Kamera, schreibt nichts.
-    Der Live-Pfad (consolidate) und der Replay-Prüfstand rufen dieselbe
-    Funktion auf. Die Parameter haben die config-Werte als Default, damit der
-    Prüfstand sie variieren kann. gate_min_conf (Tor 1) None =
-    GATE_MIN_CONF des Readers, der die Frames gelesen hat.
+    Pure function: reads no files, calls no camera, writes nothing. The live
+    path (consolidate) and the replay test bench call the same function. The
+    parameters default to the config values so the test bench can vary them.
+    gate_min_conf (gate 1) None = GATE_MIN_CONF of the reader that read the
+    frames.
     """
     if gate_min_conf is None:
         gate_min_conf = GATE_MIN_CONF[_frames_reader(frames)]
 
-    # ── Carry-first: Tail-Breite + Treppe bestimmen (Abschnitt 1+2) ──────
+    # ── Carry-first: tail width + staircase ───────────────────────────────
     tail_names, mounted, _period, trace = _determine_tail(
         frames, gate_min_conf, kipp_after, max_power_w, relative_confidence,
     )
@@ -960,30 +972,30 @@ def compute_value(frames: list,
                          block_names=block_names, trace=trace)
 
     if not mounted:
-        result.reason = "Kein solider Tail-Read im Puffer"
+        result.reason = "No solid tail read in the buffer"
         return result
 
     cutoff_idx = max(0, len(frames) - lookback)
     if mounted[-1][0] < cutoff_idx:
         result.reason = (
-            f"Letzter solider Tail-Read liegt außerhalb der letzten {lookback} Frames"
+            f"Last solid tail read is outside the last {lookback} frames"
         )
         return result
 
-    # ── Block voten ───────────────────────────────────────────────────────
+    # ── Vote the block ────────────────────────────────────────────────────
     result.block = _vote_block(frames, block_names)
-    log.info("Block-Vote: %s", result.block)
+    log.info("Block vote: %s", result.block)
 
-    # ── Grenzwert auflösen (direkt oder einstufig rekonstruiert) ─────────
-    tail_wh, note = _resolve_grenz_tail(frames, tail_names, mounted,
-                                        gate_min_conf)
+    # ── Resolve the boundary value (directly or reconstructed) ───────────
+    tail_wh, note = _resolve_boundary_tail(frames, tail_names, mounted,
+                                           gate_min_conf)
     if tail_wh is None:
-        result.reason = "Grenzwert nicht auflösbar (leeres Z, keine passende Rekonstruktion)"
+        result.reason = "Boundary value not resolvable (empty Z, no fitting reconstruction)"
         return result
 
     wh = _compose_wh(result.block, block_names, tail_wh)
     if wh is None:
-        result.reason = "Block-Vote unvollständig"
+        result.reason = "Block vote incomplete"
         return result
 
     result.wh, result.note = wh, note
@@ -991,66 +1003,66 @@ def compute_value(frames: list,
 
 
 # ---------------------------------------------------------------------------
-# Hauptablauf (Ein-/Ausgabe um den Kern herum)
+# Main flow (input/output around the core)
 # ---------------------------------------------------------------------------
 
 def consolidate() -> None:
-    from tick import tick  # Kamera/GPIO, nur im Live-Pfad
+    from tick import tick  # camera/GPIO, live path only
 
     now = datetime.now(timezone.utc)
     boundary = _floor_to_quarter(now)
     ts_folder = _fmt_folder(boundary)
     ts_entry = _fmt_entry(boundary)
 
-    log.info("consolidate() start – Grenze %s", ts_entry)
+    log.info("consolidate() start - boundary %s", ts_entry)
 
-    # ── Grenzframe + Grenzfoto erzwingen ─────────────────────────────────
+    # ── Force boundary frame + boundary photo ────────────────────────────
     tick(keep_photo=True)
 
-    # ── Puffer laden (voller Ringpuffer, spannt über ~2 Fenster) ────────
+    # ── Load the buffer (whole ring buffer, spans ~2 windows) ────────────
     frames = _load_frames()
     if not frames:
-        log.warning("Puffer leer – kein Entry geschrieben.")
+        log.warning("Buffer empty - no entry written.")
         return
-    log.info("Puffer: %d Frames verfügbar.", len(frames))
+    log.info("Buffer: %d frames available.", len(frames))
 
-    # ── Wert berechnen (reiner Kern) ─────────────────────────────────────
+    # ── Compute the value (pure core) ────────────────────────────────────
     result = compute_value(frames)
     if result.wh is None:
-        log.warning("%s – kein Entry geschrieben.", result.reason)
+        log.warning("%s - no entry written.", result.reason)
         return
     wh_int, note = result.wh, result.note
 
     log.info(
-        "Endstand: %d Wh (%.1f kWh)%s", wh_int, wh_int / 1000,
+        "Final value: %d Wh (%.1f kWh)%s", wh_int, wh_int / 1000,
         f"  note: {note}" if note else "",
     )
 
-    # ── Vorgänger + Plausibilität ─────────────────────────────────────────
-    previous_folder, previous_entry = _get_previous_entry()  # vor makedirs()!
+    # ── Previous entry + plausibility ────────────────────────────────────
+    previous_folder, previous_entry = _get_previous_entry()  # before makedirs()!
     last_plausible_entry = _get_last_plausible_entry()
     plausible = _check_plausibility(wh_int, ts_entry, last_plausible_entry)
-    log.info("Plausibilität: %s", plausible)
+    log.info("Plausible: %s", plausible)
 
-    # ── Schreiben ─────────────────────────────────────────────────────────
+    # ── Write ─────────────────────────────────────────────────────────────
     entry_dir = os.path.join(DATA_DIR, ts_folder)
     os.makedirs(entry_dir, exist_ok=True)
 
     entry_file = _write_entry(entry_dir, ts_entry, wh_int, plausible, note)
-    log.info("Entry geschrieben: %s", entry_file)
+    log.info("Entry written: %s", entry_file)
 
-    # ── Vorherigen Entry ggf. mit jetzt verfügbaren Folgeframes korrigieren ─
+    # ── Correct the previous entry with the frames available now ─────────
     previous_overwritten = _maybe_overwrite_previous(
         frames, result.tail_names, result.mounted, result.block,
         result.block_names, previous_folder, previous_entry,
     )
 
     _git_commit_push(ts_entry, entry_dir, previous_folder, previous_overwritten)
-    log.info("Committed und gepusht: %s", ts_entry)
+    log.info("Committed and pushed: %s", ts_entry)
 
 
 # ---------------------------------------------------------------------------
-# Einstiegspunkt
+# Entry point
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
@@ -1058,13 +1070,13 @@ if __name__ == "__main__":
 
     lock = _acquire_lock()
     if lock is None:
-        log.info("Lock belegt – consolidate läuft noch. Beende.")
+        log.info("Lock taken - consolidate still running. Exiting.")
         sys.exit(0)
 
     try:
         consolidate()
     except Exception as e:
-        log.exception("Unerwarteter Fehler in consolidate(): %s", e)
+        log.exception("Unexpected error in consolidate(): %s", e)
         sys.exit(1)
     finally:
         lock.close()

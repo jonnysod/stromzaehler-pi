@@ -211,14 +211,14 @@
 
   <script>
     // ── State ──────────────────────────────────────────────────────────
-    let allEntries      = [];   // [{timestamp, value}], volle Reihe
-    let allDiffs        = [];   // parallel zu allEntries; diffs[0] = null
+    let allEntries      = [];   // [{timestamp, value}], full series
+    let allDiffs        = [];   // parallel to allEntries; diffs[0] = null
     let implausibleTs   = [];   // [ISO-string, ...]
     let chart           = null;
 
-    // ── Hilfsfunktionen ───────────────────────────────────────────────
+    // ── Helpers ───────────────────────────────────────────────────────
     function localDateString(date) {
-      // Lokaler Kalendertag als "YYYY-MM-DD" – zum Vergleich mit <input type="date">
+      // Local calendar day as "YYYY-MM-DD" - for comparison with <input type="date">
       const y = date.getFullYear();
       const m = String(date.getMonth() + 1).padStart(2, "0");
       const d = String(date.getDate()).padStart(2, "0");
@@ -232,10 +232,10 @@
       });
     }
 
-    // ── Diffs über die vollständige Reihe berechnen ───────────────────
-    // Erst nach dem Filtern werden nur die sichtbaren Einträge gezeigt –
-    // aber der Diff des ersten sichtbaren Eintrags bezieht sich auf seinen
-    // echten Vorgänger, auch wenn der außerhalb des Zeitraums liegt.
+    // ── Compute diffs over the full series ───────────────────────────
+    // Only after filtering are just the visible entries shown -
+    // but the diff of the first visible entry refers to its
+    // real predecessor, even if that lies outside the period.
     function computeAllDiffs(entries) {
       return entries.map((entry, i) => {
         if (i === 0) return null;
@@ -243,7 +243,7 @@
       });
     }
 
-    // ── Filtern ───────────────────────────────────────────────────────
+    // ── Filter ────────────────────────────────────────────────────────
     function getFilteredIndices() {
       const fromValue = document.getElementById("from-date").value;
       const toValue   = document.getElementById("to-date").value;
@@ -259,7 +259,7 @@
         .map(({ i }) => i);
     }
 
-    // ── Chart rendern ─────────────────────────────────────────────────
+    // ── Render chart ──────────────────────────────────────────────────
     function renderChart() {
       const indices = getFilteredIndices();
 
@@ -274,7 +274,7 @@
       const filteredDiffs = indices.map(i => allDiffs[i]);
 
       const labels      = filtered.map(e => formatLabel(new Date(e.timestamp)));
-      // value ist Wh-Integer → durch 1000 für kWh-Anzeige
+      // value is a Wh integer → divide by 1000 for the kWh display
       const diffData    = filteredDiffs.map(d => d !== null ? +(d / 1000).toFixed(3) : null);
       const baseValue   = filtered[0].value;
       const cumulData   = filtered.map(e => +((e.value - baseValue) / 1000).toFixed(3));
@@ -388,7 +388,7 @@
       });
     }
 
-    // ── Daten laden ───────────────────────────────────────────────────
+    // ── Load data ─────────────────────────────────────────────────────
     async function loadData() {
       const status = document.getElementById("status");
       try {

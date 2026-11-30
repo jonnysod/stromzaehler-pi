@@ -338,7 +338,7 @@ def _kipp_text(e, names):
         span = _local(names[gone[0]])
     else:
         span = f"{_local(names[gone[0]])}-{_local(names[gone[-1]])}"
-    why = ", whole history (wrong seed)" if e["fix_a"] else ""
+    why = ", whole history (wrong seed)" if e["wrong_seed"] else ""
     return f"KIPP: discards {len(gone)} frame(s) {span}{why}"
 
 

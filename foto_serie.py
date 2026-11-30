@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Testserie: nimmt pro Aufruf ein Foto auf (cron, einmal pro Minute).
+"""Test series: takes one photo per call (cron, once per minute).
 
-Nutzt dieselbe Aufnahme wie der Live-Betrieb (tick._take_photo). Die Serie
-enthält damit genau die Bilder, die tick im Betrieb sehen würde.
+Uses the same capture as the live system (tick._take_photo), so the series
+contains exactly the photos tick would see in operation.
 
-Dateiname: UTC-Zeitstempel im Basic-Format, z.B. 20261116T140300Z.jpg.
-Das Foto wird erst unter einem versteckten Namen geschrieben und dann
-umbenannt. Ein Abbruch hinterlässt also keine halbe Datei mit gültigem Namen.
+File name: UTC timestamp in basic format, e.g. 20261116T140300Z.jpg.
+The photo is first written under a hidden name and then renamed, so an
+abort never leaves a half-written file with a valid name.
 """
 import fcntl
 import logging
@@ -25,8 +25,8 @@ LOG_PATH = SERIES_DIR / "foto_serie.log"
 
 
 def _setup_logger():
-    # Eigener Logger mit eigenem Handler, damit eine Logging-Konfiguration
-    # beim Import von tick hier nicht hineinfunkt.
+    # Own logger with its own handler, so a logging configuration done when
+    # importing tick does not interfere here.
     log = logging.getLogger("foto_serie")
     log.setLevel(logging.INFO)
     log.propagate = False
@@ -48,19 +48,19 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            log.warning("vorheriger Lauf noch aktiv, Minute übersprungen")
+            log.warning("previous run still active, minute skipped")
             return 1
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         final = SERIES_DIR / f"{ts}.jpg"
-        # Endung .jpg behalten: rpicam-still leitet das Format aus der Endung ab.
+        # Keep the .jpg extension: rpicam-still derives the format from it.
         part = SERIES_DIR / f".{ts}.part.jpg"
 
         try:
             _take_photo(str(part))
             os.replace(part, final)
         except Exception:
-            log.exception("Aufnahme fehlgeschlagen: %s", ts)
+            log.exception("Capture failed: %s", ts)
             part.unlink(missing_ok=True)
             return 1
 
