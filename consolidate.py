@@ -46,7 +46,7 @@ Terms:
   boundary     the quarter-hour mark; the boundary frame is frames[-1]
 
 Run via cron:
-  0,15,30,45 * * * *  /usr/bin/python3 /home/jonny/stromzaehler-pi/consolidate.py
+  0,15,30,45 * * * *  /home/jonny/venv-litert/bin/python /home/jonny/stromzaehler-pi/consolidate.py
 """
 import hashlib
 import json

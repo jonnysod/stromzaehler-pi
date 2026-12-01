@@ -3,7 +3,7 @@
 Per-minute collector for the electricity meter.
 
 Run via cron:
-  1-14,16-29,31-44,46-59 * * * *  /usr/bin/python3 /home/jonny/stromzaehler-pi/tick.py
+  1-14,16-29,31-44,46-59 * * * *  /home/jonny/venv-litert/bin/python /home/jonny/stromzaehler-pi/tick.py
 
 Per run (__main__):
   1. Take the exclusive lock (if taken: exit quietly)
@@ -15,7 +15,8 @@ tick(keep_photo):
   2. Locate the meter in the photo (locate_boxes: anchor vs REF_ANCHOR, BOXES
      moved), then read all 7 boxes (read_boxes from boxen.py). No anchor, no
      frame: boxes that were not moved would misread systematically.
-  3. Build the frame and append it to the ring buffer (cap RING_BUFFER_SIZE, atomic)
+  3. Build the frame, log it in full (with the reader's raw extras) and
+     append it without raw to the ring buffer (cap RING_BUFFER_SIZE, atomic)
   4. Drop the photo (keep_photo=False) or leave it at the fixed path (True)
 
 Nothing is committed. No entry.json. That is consolidate()'s job.
@@ -25,7 +26,7 @@ reentrant, and consolidate already holds it when it calls tick()).
 File paths (all gitignored, from config.py):
   RING_BUFFER_PATH    - active frame buffer (JSON)
   KEEP_PHOTO_PATH     - boundary photo for consolidate
-  RAW_FRAMES_LOG_PATH - raw frame JSONL (rotating)
+  RAW_FRAMES_LOG_PATH - raw frame JSONL incl. raw (rotating)
 """
 import fcntl
 import json
@@ -50,6 +51,7 @@ from config import (
     RAW_FRAMES_LOG_PATH,
     DEBUG_BOX_CROPS,
     DEBUG_BOX_CROPS_DIR,
+    READER,
 )
 
 # ---------------------------------------------------------------------------
@@ -72,12 +74,13 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # Second logger: raw frames as JSONL, size-capped, separate from the INFO log.
-# backupCount=1: active file + one rotated file ≈ 1 MB cap.
+# backupCount=1: active file + one rotated file ≈ 4 MB cap. With jomjol's raw
+# model outputs a frame is about 1.1 KB, so that is about 2.5 days.
 _frame_log = logging.getLogger("raw_frames")
 _frame_log.propagate = False
 _frame_handler = logging.handlers.RotatingFileHandler(
     RAW_FRAMES_LOG_PATH,
-    maxBytes=500 * 1024,
+    maxBytes=2 * 1024 * 1024,
     backupCount=1,
     encoding="utf-8",
 )
@@ -193,18 +196,33 @@ def _save_buffer(buf: dict) -> None:
 # Build a frame
 # ---------------------------------------------------------------------------
 
-def _make_frame(now: datetime, reads: dict) -> dict:
+def _make_frame(now: datetime, reads: dict, reader: str) -> dict:
     """
-    Builds one frame record.
+    Builds one frame record, as written to the raw frame log.
 
-    reads : {boxname: (char, confidence)} as returned by read_boxes()
+    reads  : {boxname: {"value", "conf", "raw"}} as returned by read_boxes()
+    reader : the reader that produced reads ("jomjol" | "tesseract")
     t is a diagnostic label/join key, it does not drive any logic.
     """
+    return {"t": _fmt(now), "reader": reader, "reads": reads}
+
+
+def _fmt_reads(reads: dict) -> str:
+    """Short log form of the reads: 'd1=0.00/100 ... Z=4.23/100' (value/conf)."""
+    return " ".join(
+        f"{name}={'-' if r['value'] is None else format(r['value'], '.2f')}/{r['conf']}"
+        for name, r in reads.items()
+    )
+
+
+def _buffer_frame(frame: dict) -> dict:
+    """The frame for the ring buffer: without raw. consolidate needs only
+    value and conf; raw is for diagnosis and stays in the raw frame log."""
     return {
-        "t": _fmt(now),
+        **frame,
         "reads": {
-            name: [char, conf]
-            for name, (char, conf) in reads.items()
+            name: {"value": r["value"], "conf": r["conf"]}
+            for name, r in frame["reads"].items()
         },
     }
 
@@ -246,9 +264,11 @@ def tick(keep_photo: bool = False) -> None:
             debug_label=debug_label,
             debug_dir=DEBUG_BOX_CROPS_DIR if DEBUG_BOX_CROPS else None,
             boxes=boxes,
+            reader=READER,
         )
         log.info("Frame %s: %s  anchor %s", _fmt(now),
-                 {k: v for k, v in reads.items()}, anchor_shift(anchor))
+                 _fmt_reads(reads),
+                 anchor_shift(anchor))
     except Exception as e:
         log.error("Photo or reading failed: %s", e)
         if cleanup_foto:
@@ -264,14 +284,14 @@ def tick(keep_photo: bool = False) -> None:
             except OSError:
                 pass
 
-    frame = _make_frame(now, reads)
+    frame = _make_frame(now, reads, READER)
 
     # ── Log the raw frame ─────────────────────────────────────────────────
     _frame_log.info(json.dumps(frame, ensure_ascii=False))
 
     # ── Update the ring buffer ────────────────────────────────────────────
     buf = _load_buffer()
-    buf["frames"].append(frame)
+    buf["frames"].append(_buffer_frame(frame))
     # Cut off the oldest frames when the cap is exceeded
     if len(buf["frames"]) > RING_BUFFER_SIZE:
         buf["frames"] = buf["frames"][-RING_BUFFER_SIZE:]
