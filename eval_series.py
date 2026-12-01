@@ -15,6 +15,11 @@ A value is 'correct' when it equals stand_min or stand_max of the reference.
 Values are Wh; for the comparison they are cut to the 7 meter digits
 (100 Wh, rounded down), like the reference.
 
+--chained runs consolidate every 15 minutes over the whole series, like cron,
+and keeps the entries those runs write. Each run corrects the entry before
+it, exactly as consolidate() does. Without --chained every reference time is
+computed on its own, with one later run for the corrected value.
+
 Reads come from the replay_consolidate cache of the chosen --reader
 (default READER from config.py): jomjol (raw model outputs, gate applied
 when the frames are built) or tesseract (multi-crop, selection rule v1).
@@ -26,6 +31,7 @@ without reading.
 Examples:
   python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115
   python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --reader tesseract
+  python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --chained
   python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --reader tesseract \\
       --cache ~/dev/stromzaehler-testdaten/serie-20261115/cache/variants_multi_5e37d8a254.json
 """
@@ -56,16 +62,41 @@ def _verdict(value, ref):
     return "correct" if value in (ref["stand_min"], ref["stand_max"]) else "wrong"
 
 
-def _corrected(immediate, later_frames, later, t):
-    """Value of the entry at t after the run at t + 15 min (see consolidate())."""
-    if immediate is None or later.wh is None or not later.mounted:
-        return immediate
+def _revised(wh, later_frames, later, t):
+    """Wh of the entry at t after a later run has seen more frames, with the
+    same rules as consolidate(): only an existing entry is corrected, and only
+    when the later run itself writes an entry."""
+    if wh is None or later.wh is None or not later.mounted:
+        return wh
     idx = _frame_idx_nearest(later_frames, t)
     tail = _resolve_tail_at(later.tail_names, later.mounted, idx)
     if tail is None:
-        return immediate
+        return wh
     new = _compose_wh(later.block, later.block_names, tail)
-    return immediate if new is None else _fmt(new)
+    return wh if new is None else new
+
+
+def _run_chain(buffer_up_to, t_first, t_last, rel, params):
+    """consolidate every RUN_EVERY from t_first to t_last, like cron.
+
+    Returns ({t: Wh written by the run at t}, {t: Wh of that entry at the
+    end}). Entries only correct the one before them, so the value at the end
+    is the value after the next run."""
+    entries = []    # oldest first: {"value_raw", "t"}
+    written = {}
+    t = t_first
+    while t <= t_last:
+        frames = buffer_up_to(t)
+        if frames:
+            res = compute_value(frames, relative_confidence=rel, **params)
+            if res.wh is not None:
+                if entries:
+                    prev = entries[-1]
+                    prev["value_raw"] = _revised(prev["value_raw"], frames, res, prev["t"])
+                entries.append({"value_raw": res.wh, "t": t})
+                written[t] = res.wh
+        t += RUN_EVERY
+    return written, {e["t"]: e["value_raw"] for e in entries}
 
 
 def main():
@@ -83,6 +114,8 @@ def main():
     p.add_argument("--jobs", type=int, default=os.cpu_count(),
                    help="parallel processes for reading missing photos")
     p.add_argument("--details", action="store_true", help="one line per reference time")
+    p.add_argument("--chained", action="store_true",
+                   help="run consolidate every 15 min over the whole series, like cron")
     a = p.parse_args()
     logging.getLogger("consolidate").setLevel(logging.WARNING)
 
@@ -113,18 +146,30 @@ def main():
     with open(os.path.join(series, "referenz.csv")) as f:
         refs = list(csv.DictReader(f))
 
+    ref_times = [datetime.strptime(r["zeit_utc"], REF_T_FMT).replace(tzinfo=timezone.utc)
+                 for r in refs]
+    # first quarter mark at or after the first photo
+    t_first = utcs[0].replace(second=0, microsecond=0)
+    t_first += timedelta(minutes=-t_first.minute % 15)
+
     gate = GATE_MIN_CONF[a.reader] if a.gate_min_conf is None else a.gate_min_conf
+    mode = "chained" if a.chained else "each time on its own"
     print(f"reader: {a.reader}   cache: {os.path.basename(cache_file)}   "
-          f"gate {gate}   {len(refs)} reference times")
+          f"gate {gate}   {mode}   {len(refs)} reference times")
     for rel in (False, True):
         counts = {k: {"correct": 0, "wrong": 0, "no_value": 0} for k in ("immediate", "corrected")}
-        for ref in refs:
-            t = datetime.strptime(ref["zeit_utc"], REF_T_FMT).replace(tzinfo=timezone.utc)
-            frames = buffer_up_to(t)
-            immediate = _fmt(compute_value(frames, relative_confidence=rel, **params).wh)
-            later_frames = buffer_up_to(t + RUN_EVERY)
-            later = compute_value(later_frames, relative_confidence=rel, **params)
-            corrected = _corrected(immediate, later_frames, later, t)
+        if a.chained:
+            written, final = _run_chain(buffer_up_to, t_first, max(ref_times) + RUN_EVERY,
+                                        rel, params)
+        for ref, t in zip(refs, ref_times):
+            if a.chained:
+                immediate, corrected = _fmt(written.get(t)), _fmt(final.get(t))
+            else:
+                immediate_wh = compute_value(buffer_up_to(t), relative_confidence=rel, **params).wh
+                later_frames = buffer_up_to(t + RUN_EVERY)
+                later = compute_value(later_frames, relative_confidence=rel, **params)
+                immediate = _fmt(immediate_wh)
+                corrected = _fmt(_revised(immediate_wh, later_frames, later, t))
             vi, vc = _verdict(immediate, ref), _verdict(corrected, ref)
             counts["immediate"][vi] += 1
             counts["corrected"][vc] += 1
