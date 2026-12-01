@@ -55,6 +55,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -81,6 +82,8 @@ from config import (
 # Logger
 # ---------------------------------------------------------------------------
 _TS_FMT = "%Y-%m-%dT%H:%M:%S"
+# The format ends in Z, so asctime must be UTC (logging uses local time by default).
+logging.Formatter.converter = time.gmtime
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)sZ %(levelname)s %(message)s",

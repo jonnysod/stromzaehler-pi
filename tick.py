@@ -66,6 +66,8 @@ _TS_BASIC  = "%Y%m%dT%H%M%S"       # basic format for file names/labels
 # ---------------------------------------------------------------------------
 # Logger
 # ---------------------------------------------------------------------------
+# The format ends in Z, so asctime must be UTC (logging uses local time by default).
+logging.Formatter.converter = time.gmtime
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)sZ %(levelname)s %(message)s",
