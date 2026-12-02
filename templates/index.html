@@ -99,6 +99,10 @@
 
     .filters button:hover { background: var(--bg); }
 
+    .filters button:disabled { cursor: default; opacity: 0.6; }
+
+    .filters #refresh { margin-left: auto; }
+
     /* ── Chart card ── */
     .chart-card {
       background: var(--surface);
@@ -185,6 +189,7 @@
     <label for="to-date">Bis</label>
     <input type="date" id="to-date">
     <button id="reset-filter">Zurücksetzen</button>
+    <button id="refresh">Aktualisieren</button>
   </div>
 
   <div class="chart-card">
@@ -389,13 +394,19 @@
     }
 
     // ── Load data ─────────────────────────────────────────────────────
+    // Called on page load and by the refresh button. The date filter stays
+    // as it is; only the data is fetched again.
     async function loadData() {
-      const status = document.getElementById("status");
+      const status  = document.getElementById("status");
+      const refresh = document.getElementById("refresh");
+      refresh.disabled = true;
+      refresh.textContent = "Lädt…";
       try {
+        // no-store: always fetch fresh data, never from the browser cache
         const [absRes, implRes, statsRes] = await Promise.all([
-          fetch("/api/data/absolute"),
-          fetch("/api/data/implausible"),
-          fetch("/api/data/stats"),
+          fetch("/api/data/absolute",    { cache: "no-store" }),
+          fetch("/api/data/implausible", { cache: "no-store" }),
+          fetch("/api/data/stats",       { cache: "no-store" }),
         ]);
 
         if (!absRes.ok || !implRes.ok || !statsRes.ok) {
@@ -416,6 +427,9 @@
         renderChart();
       } catch (err) {
         status.textContent = `Fehler: ${err.message}`;
+      } finally {
+        refresh.disabled = false;
+        refresh.textContent = "Aktualisieren";
       }
     }
 
@@ -427,6 +441,7 @@
       document.getElementById("to-date").value   = "";
       renderChart();
     });
+    document.getElementById("refresh").addEventListener("click", loadData);
 
     loadData();
   </script>
