@@ -16,3 +16,6 @@ cron.log
 # Claude Code (local only)
 CLAUDE.md
 .claude/settings.local.json
+
+# Archived plans (local only, private; copy in the claude.ai project)
+docs/archive/
