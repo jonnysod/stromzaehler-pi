@@ -99,11 +99,10 @@ Open: compare the fixed tariff with spot prices per quarter hour.
   Python and JS.
 
 **Integrity**
+- **Write `entry.json` atomically** (temp file + `os.replace`, like the ring buffer) — for a few
+  milliseconds a reader sees an empty or half file. The dashboard skips such a file; any other
+  reader of the data repo would not.
 - **OpenTimestamps** — relevant only if readings ever have to hold up towards the grid operator.
-
-**Repository**
-- **Housekeeping** — branches `backup/pre-rebase`, `chore/claude-code-setup` and `fix/lens-position`
-  (already in `main`) can go, locally and on GitHub; ignored test PNGs lie in the repo folder.
 
 **Hardware**
 - **3D-printed camera mount** — currently tape. After any change of position, check the anchor.

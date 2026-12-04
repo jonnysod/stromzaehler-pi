@@ -42,7 +42,8 @@ recompress them.
   ```
 - `config.py`: copy from `config.example.py` and set `INITIAL_VALUE` / `INITIAL_VALUE_TIMESTAMP`
   to a hand reading. When constants change, recreate it from `config.example.py`; it does not have
-  to stay backward compatible.
+  to stay backward compatible. Cron reads it every minute: prepare the new file next to it, carry
+  over every deviation `diff` shows, then swap it with `mv`.
   ```bash
   cp config.example.py config.py
   ```
