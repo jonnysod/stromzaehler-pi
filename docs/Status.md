@@ -13,9 +13,10 @@ pushed to the private data repo `stromzaehler-daten`, whose history starts with
 **On `main`, not pushed:** the dashboard refresh button (`1ea0f7c`), to be reworked before it
 goes to the Pi; the documentation in `docs/` and the shortened `README.md` (2026-12-03).
 
-**`config.py` on the Pi:** recreated from `config.example.py` on 2026-12-01; only
-`INITIAL_VALUE` and `INITIAL_VALUE_TIMESTAMP` changed. `KIPP_RELATIVE_CONFIDENCE = False` there,
-while the test bench numbers were computed with `True` (no difference for jomjol).
+**`config.py` on the Pi:** recreated from `config.example.py` on 2026-12-04 for the dashboard
+constants. It differs in `INITIAL_VALUE`, `INITIAL_VALUE_TIMESTAMP` and
+`KIPP_RELATIVE_CONFIDENCE = True`, kept as it was; the test bench numbers were computed with
+`True` as well (no difference for jomjol).
 
 **Crontab:** venv Python, output to the journal (see Runbook). **Dashboard service:** system
 Python.
