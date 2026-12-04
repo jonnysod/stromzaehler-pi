@@ -249,6 +249,11 @@ one decimal. "Refresh" reloads the data without reloading the page; the date fil
 API requests bypass the browser cache. `config.py` and the template are loaded at start (restart:
 Runbook).
 
+The API reads each `entry.json` once and keeps it in memory; only the newest two entries are read
+again on every request. This is safe because consolidate rewrites only the newest entry (see "The
+newest entry may be revised"); the second one covers a request that falls between writing an entry
+and correcting the one before. A restart empties the cache.
+
 ### Logs
 Log times are UTC (`logging.Formatter.converter = time.gmtime`), matching the `Z` in the
 timestamps. tick logs one short line per frame with every read and the anchor shift

@@ -64,7 +64,8 @@ Log times are UTC.
 
 systemd service `stromzaehler-dashboard`, running with the **system Python** (`python3-flask`; it
 does not import `boxen.py`). Open `http://<pi>:5000`. Restart after any change to the code,
-`config.py` or `templates/`:
+`config.py` or `templates/`, and after editing entries in the data repo by hand (the dashboard caches
+them):
 
 ```bash
 sudo systemctl restart stromzaehler-dashboard
@@ -155,7 +156,7 @@ python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 --at '
 | `ModuleNotFoundError` for `numpy` or `ai_edge_litert` | script ran with the system Python instead of the venv |
 | `ModuleNotFoundError: RPi` in the venv | venv created without `--system-site-packages` |
 | `ImportError` from `config` | `config.py` older than `config.example.py` → recreate it |
-| Dashboard shows old data or an old layout | service not restarted after a change to the code, `config.py` or `templates/`; otherwise "Refresh" |
+| Dashboard shows old data or an old layout | service not restarted after a change to the code, `config.py` or `templates/`, or after editing the data repo by hand (entries are cached); otherwise "Refresh" |
 | No entry at a quarter hour | `Z` unreadable and no reconstruction possible (the gap is intended), or a failed photo → `journalctl -t stromzaehler-consolidate` |
 | ssh "Operation timed out" | Pi hangs → Backlog, Known defects |
 | git fails with "File exists" on a `.lock` | a Claude session ran git without delete permission → remove the stale `.git/*.lock` |
