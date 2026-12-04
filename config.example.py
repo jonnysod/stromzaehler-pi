@@ -97,3 +97,15 @@ MAX_PLAUSIBLE_INCREASE_PER_15_MIN = 5000
 
 # How many days back to search for the last plausible measurement.
 SEARCH_DAYS_FOR_PLAUSIBLE_DATA = 7
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+
+# Quick picks for the window length, in hours, shown in this order. Labels are
+# derived: from 48 h on, a whole number of days is shown in days ("7 T"),
+# everything else in hours ("6 h").
+DASHBOARD_SPANS_H = [3, 6, 24, 168, 720]
+
+# Window length on page load, in hours. The page starts in live mode.
+DASHBOARD_DEFAULT_SPAN_H = 24

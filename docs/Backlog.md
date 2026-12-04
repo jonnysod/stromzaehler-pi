@@ -86,6 +86,18 @@ Open: compare the fixed tariff with spot prices per quarter hour.
 - **Time sanity trimming in consolidate** against a cold boot or a long outage — reassess after the
   first long outage.
 
+**Dashboard**
+- **kWh per day for long windows** — average power stays comparable across bucket sizes, but for
+  weeks and months energy per day is easier to read. It would be a second unit on the page.
+- **Range filter in the API** (`?from=…&to=…`) — the page loads every entry on each load, about
+  35 000 after a year. The folder names are sortable timestamps, so the server can skip entries
+  outside the window without opening them. Measure the load on the Pi first.
+  The same idea for live mode: `?since=…` returns only entries after the newest one the page
+  holds, plus the newest two again, because consolidate may still rewrite the newest. Keeping
+  entries in the browser across page loads (localStorage) is not worth it: a restart of the
+  service would no longer empty every cache, and the rule about the newest entries would live in
+  Python and JS.
+
 **Integrity**
 - **OpenTimestamps** — relevant only if readings ever have to hold up towards the grid operator.
 

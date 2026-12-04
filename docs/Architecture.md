@@ -59,6 +59,7 @@ boxen.py               single source for BOXES and REF_ANCHOR; anchor; both read
 tick.py                per-minute collector
 consolidate.py         quarter-hour value, entry, commit and push; terms block at the top
 dashboard.py           Flask dashboard (templates/index.html)
+static/                dashboard modules: power.js, time_axis.js, drag_zoom.js
 config.example.py      template for config.py: every parameter, commented
 models/                jomjol models; source, version, checksums, licence in models/README.md
 boxen_test.py          calibration: overlay, contact sheet, Tesseract check
@@ -244,10 +245,26 @@ No hash chain. `image_hash` is the fixed link between an entry and its photo.
 
 ### Dashboard
 Flask on port 5000 in the local network. `GET /` (`index.html`, Chart.js), `GET
-/api/data/absolute`, `/api/data/implausible`, `/api/data/stats`. `value_raw` is shown in kWh with
-one decimal. "Refresh" reloads the data without reloading the page; the date filter stays and the
-API requests bypass the browser cache. `config.py` and the template are loaded at start (restart:
-Runbook).
+/api/data/absolute`, `/api/data/implausible`, `/api/data/stats`. The page loads all entries and
+navigates in the browser. The total in the header is `value_raw` in kWh with one decimal. The API
+requests bypass the browser cache. `config.py` and the template are loaded at start (restart:
+Runbook); `static/` is read on every request.
+
+- **Window:** a length and an end, or live (the end follows the running quarter hour). Quick picks
+  (`DASHBOARD_SPANS_H`), zoom out (double length), ◀ ▶ (half a length), selecting a range in the
+  chart (`static/drag_zoom.js`), and From/To. Window ends are quarter hours, the shortest window
+  is 1 h.
+- **Average power instead of energy per interval** (`static/power.js`): each interval between two
+  plausible entries is drawn as its average power over the whole interval, as a step line. A
+  missing entry gives one longer step with the right average instead of a spike with twice the
+  energy. A step longer than the shown resolution is dashed. Average power stays comparable when
+  long windows (more than 400 quarter hours) are averaged per bucket of local calendar time:
+  energy ÷ covered time, with intervals split at bucket boundaries, never an average of averages.
+- **Time axis without a date adapter** (`static/time_axis.js`): a linear axis in ms with ticks on
+  round local times. Days and months are counted on the calendar, because a day with a clock
+  change has 23 or 25 hours.
+- **Live** reloads the data one minute after every quarter hour, when consolidate has written;
+  in between the window only follows the clock.
 
 The API reads each `entry.json` once and keeps it in memory; only the newest two entries are read
 again on every request. This is safe because consolidate rewrites only the newest entry (see "The

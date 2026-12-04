@@ -5,7 +5,7 @@ import threading
 from datetime import datetime
 from flask import Flask, render_template, jsonify
 
-from config import DATA_REPO_DIR, INITIAL_VALUE
+from config import DATA_REPO_DIR, INITIAL_VALUE, DASHBOARD_SPANS_H, DASHBOARD_DEFAULT_SPAN_H
 
 DATA_DIR = os.path.join(DATA_REPO_DIR, "data")
 
@@ -101,7 +101,11 @@ def scan_data():
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    page_config = {
+        "spans_h": DASHBOARD_SPANS_H,
+        "default_span_h": DASHBOARD_DEFAULT_SPAN_H,
+    }
+    return render_template("index.html", page_config=page_config)
 
 
 @app.route("/api/data/absolute")

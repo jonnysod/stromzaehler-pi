@@ -17,6 +17,7 @@
       --indigo:    #6366f1;
       --indigo-bg: rgba(99, 102, 241, 0.10);
       --red:       #ef4444;
+      --green:     #16a34a;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -26,6 +27,10 @@
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       padding: 2rem;
+    }
+
+    @media (max-width: 600px) {
+      body { padding: 1rem; }
     }
 
     /* ── Header ── */
@@ -64,30 +69,36 @@
       margin-top: 0.1rem;
     }
 
-    /* ── Filter ── */
-    .filters {
+    /* ── Navigation ── */
+    .controls {
       display: flex;
       align-items: center;
-      gap: 0.6rem;
+      gap: 0.9rem;
       margin-bottom: 1.25rem;
       flex-wrap: wrap;
     }
 
-    .filters label {
+    .group {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+
+    .controls label {
       font-size: 0.8rem;
       color: var(--muted);
     }
 
-    .filters input[type="date"] {
+    .controls input[type="datetime-local"] {
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 0.35rem 0.55rem;
+      padding: 0.3rem 0.5rem;
       font-size: 0.8rem;
       background: var(--surface);
       color: var(--text);
     }
 
-    .filters button {
+    .controls button {
       border: 1px solid var(--border);
       background: var(--surface);
       border-radius: 6px;
@@ -95,13 +106,39 @@
       font-size: 0.8rem;
       cursor: pointer;
       color: var(--muted);
+      min-width: 2.2rem;
     }
 
-    .filters button:hover { background: var(--bg); }
+    .controls button:hover { background: var(--bg); }
 
-    .filters button:disabled { cursor: default; opacity: 0.6; }
+    .controls button.active {
+      border-color: var(--indigo);
+      color: var(--indigo);
+      background: var(--indigo-bg);
+    }
 
-    .filters #refresh { margin-left: auto; }
+    #live::before {
+      content: "";
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--border);
+      margin-right: 0.4rem;
+      vertical-align: 1px;
+    }
+
+    #live.active::before { background: var(--green); }
+
+    .controls .range {
+      margin-left: auto;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+    }
+
+    @media (max-width: 600px) {
+      .controls .range { margin-left: 0; }
+    }
 
     /* ── Chart card ── */
     .chart-card {
@@ -109,6 +146,18 @@
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 1.5rem 1.5rem 1rem;
+    }
+
+    /* drag_zoom.js draws its selection in here, over the canvas */
+    .chart-wrap {
+      position: relative;
+      height: 360px;
+      user-select: none;
+    }
+
+    @media (max-width: 600px) {
+      .chart-card { padding: 1rem 0.5rem 0.75rem; }
+      .chart-wrap { height: 280px; }
     }
 
     /* ── Legend ── */
@@ -131,6 +180,12 @@
       width: 10px;
       height: 10px;
       border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .legend-dash {
+      width: 16px;
+      border-top: 2px dashed var(--amber);
       flex-shrink: 0;
     }
 
@@ -183,28 +238,49 @@
     </div>
   </header>
 
-  <div class="filters">
-    <label for="from-date">Von</label>
-    <input type="date" id="from-date">
-    <label for="to-date">Bis</label>
-    <input type="date" id="to-date">
-    <button id="reset-filter">Zurücksetzen</button>
-    <button id="refresh">Aktualisieren</button>
+  <div class="controls">
+    <div class="group" id="spans"></div>
+    <div class="group">
+      <button id="zoom-out" title="Rauszoomen: doppelte Fensterlänge">−</button>
+    </div>
+    <div class="group">
+      <button id="back" title="Zurück um eine halbe Fensterlänge">◀</button>
+      <button id="forward" title="Vor um eine halbe Fensterlänge">▶</button>
+    </div>
+    <div class="group">
+      <button id="live" title="Fenster folgt den neuesten Daten">Live</button>
+    </div>
+    <div class="group range">
+      <span class="group">
+        <label for="from">Von</label>
+        <input type="datetime-local" id="from" step="900">
+      </span>
+      <span class="group">
+        <label for="to">Bis</label>
+        <input type="datetime-local" id="to" step="900">
+      </span>
+    </div>
   </div>
 
   <div class="chart-card">
     <div class="legend">
       <div class="legend-item">
         <div class="legend-dot" style="background: var(--amber)"></div>
-        Verbrauch pro Intervall (kWh)
+        <span id="power-legend">Leistung (W)</span>
       </div>
       <div class="legend-item">
         <div class="legend-dot" style="background: var(--indigo)"></div>
-        Kumuliert seit Bereichsstart (kWh)
+        Energie seit Fensterbeginn (kWh)
+      </div>
+      <div class="legend-item">
+        <div class="legend-dash"></div>
+        Lücke: Mittelwert über die ganze Lücke
       </div>
     </div>
 
-    <canvas id="chart" height="90"></canvas>
+    <div class="chart-wrap">
+      <canvas id="chart"></canvas>
+    </div>
 
     <div class="implausible-strip-wrap" id="strip-wrap" style="display:none">
       <div class="implausible-strip-label">Unplausible Messungen</div>
@@ -214,166 +290,205 @@
     <div class="status" id="status">Lade Daten…</div>
   </div>
 
-  <script>
+  <script id="page-config" type="application/json">{{ page_config | tojson }}</script>
+
+  <script type="module">
+    import {
+      timeScale, chooseStep, floorTo, addStep, BUCKET_STEPS, formatRange, formatDateTime, formatTime,
+    } from "{{ url_for('static', filename='time_axis.js') }}";
+    import { toIntervals, clip, aggregate, cumulativeWh, QUARTER_MS } from "{{ url_for('static', filename='power.js') }}";
+    import { attachDragZoom } from "{{ url_for('static', filename='drag_zoom.js') }}";
+
+    const CONFIG = JSON.parse(document.getElementById("page-config").textContent);
+
+    const HOUR_MS = 60 * 60 * 1000;
+    // Smallest window: four quarter hours.
+    const MIN_SPAN_MS = HOUR_MS;
+    // Largest window, so that zooming out ends somewhere.
+    const MAX_SPAN_MS = 400 * 24 * HOUR_MS;
+    // At most this many steps are drawn; longer windows are averaged per bucket.
+    const MAX_POINTS = 400;
+    // consolidate writes at :00, :15, :30 and :45 and needs a moment for it.
+    const LIVE_FETCH_DELAY_MS = 60 * 1000;
+    // In live mode the window follows the clock once a minute.
+    const LIVE_TICK_MS = 60 * 1000;
+
     // ── State ──────────────────────────────────────────────────────────
-    let allEntries      = [];   // [{timestamp, value}], full series
-    let allDiffs        = [];   // parallel to allEntries; diffs[0] = null
-    let implausibleTs   = [];   // [ISO-string, ...]
-    let chart           = null;
+    // The window: its length, its end, and whether the end follows now.
+    const view = {
+      spanMs: CONFIG.default_span_h * HOUR_MS,
+      endMs: Date.now(),
+      live: true,
+    };
 
-    // ── Helpers ───────────────────────────────────────────────────────
-    function localDateString(date) {
-      // Local calendar day as "YYYY-MM-DD" - for comparison with <input type="date">
-      const y = date.getFullYear();
-      const m = String(date.getMonth() + 1).padStart(2, "0");
-      const d = String(date.getDate()).padStart(2, "0");
-      return `${y}-${m}-${d}`;
+    let intervals     = [];          // power.toIntervals over all plausible entries
+    let implausibleTs = [];          // [ISO string, ...]
+    let bucketCache   = new Map();   // bucket step -> aggregated intervals
+    let loadedAt      = null;
+    let nextFetchAt   = 0;
+    let loading       = false;
+    let powerPoints   = [];          // data of the power dataset, for the segment style
+    let chart         = null;
+
+    // ── Window ─────────────────────────────────────────────────────────
+    const floorQuarter = ms => Math.floor(ms / QUARTER_MS) * QUARTER_MS;
+    const ceilQuarter  = ms => Math.ceil(ms / QUARTER_MS) * QUARTER_MS;
+    const roundQuarter = ms => Math.round(ms / QUARTER_MS) * QUARTER_MS;
+
+    // The latest sensible window end: the quarter hour now running. Window
+    // ends are always quarter hours, so the Von/Bis fields fit their step.
+    const latestEnd = () => ceilQuarter(Date.now());
+
+    function currentEnd() {
+      return view.live ? latestEnd() : view.endMs;
     }
 
-    function formatLabel(date) {
-      return date.toLocaleString("de-DE", {
-        day: "2-digit", month: "2-digit",
-        hour: "2-digit", minute: "2-digit",
-      });
+    // Sets the window to [fromMs, toMs] outside live mode. Too short or too
+    // long windows keep their centre.
+    function setWindow(fromMs, toMs) {
+      const span = Math.min(MAX_SPAN_MS, Math.max(MIN_SPAN_MS, toMs - fromMs));
+      const end = span === toMs - fromMs ? toMs : (fromMs + toMs) / 2 + span / 2;
+      view.spanMs = span;
+      view.endMs = Math.min(roundQuarter(end), latestEnd());
+      view.live = false;
+      render();
     }
 
-    // ── Compute diffs over the full series ───────────────────────────
-    // Only after filtering are just the visible entries shown -
-    // but the diff of the first visible entry refers to its
-    // real predecessor, even if that lies outside the period.
-    function computeAllDiffs(entries) {
-      return entries.map((entry, i) => {
-        if (i === 0) return null;
-        return entry.value - entries[i - 1].value;
-      });
+    function pickSpan(hours) {
+      view.spanMs = hours * HOUR_MS;
+      render();
     }
 
-    // ── Filter ────────────────────────────────────────────────────────
-    function getFilteredIndices() {
-      const fromValue = document.getElementById("from-date").value;
-      const toValue   = document.getElementById("to-date").value;
-
-      return allEntries
-        .map((entry, i) => ({ entry, i }))
-        .filter(({ entry }) => {
-          const day = localDateString(new Date(entry.timestamp));
-          if (fromValue && day < fromValue) return false;
-          if (toValue   && day > toValue)   return false;
-          return true;
-        })
-        .map(({ i }) => i);
-    }
-
-    // ── Render chart ──────────────────────────────────────────────────
-    function renderChart() {
-      const indices = getFilteredIndices();
-
-      if (indices.length === 0) {
-        document.getElementById("status").textContent = "Keine Messwerte im gewählten Zeitraum.";
-        if (chart) { chart.data.labels = []; chart.data.datasets.forEach(ds => ds.data = []); chart.update(); }
-        renderStrip([], []);
+    function zoomOut() {
+      const span = Math.min(MAX_SPAN_MS, view.spanMs * 2);
+      if (view.live) {
+        view.spanMs = span;
+        render();
         return;
       }
-
-      const filtered      = indices.map(i => allEntries[i]);
-      const filteredDiffs = indices.map(i => allDiffs[i]);
-
-      const labels      = filtered.map(e => formatLabel(new Date(e.timestamp)));
-      // value is a Wh integer → divide by 1000 for the kWh display
-      const diffData    = filteredDiffs.map(d => d !== null ? +(d / 1000).toFixed(3) : null);
-      const baseValue   = filtered[0].value;
-      const cumulData   = filtered.map(e => +((e.value - baseValue) / 1000).toFixed(3));
-
-      document.getElementById("status").textContent =
-        `${filtered.length} Messwerte · ${formatLabel(new Date(filtered[0].timestamp))} – ${formatLabel(new Date(filtered[filtered.length - 1].timestamp))}`;
-
-      if (chart) {
-        chart.data.labels = labels;
-        chart.data.datasets[0].data = diffData;
-        chart.data.datasets[1].data = cumulData;
-        chart.update();
-      } else {
-        const ctx = document.getElementById("chart").getContext("2d");
-        chart = new Chart(ctx, {
-          type: "line",
-          data: {
-            labels,
-            datasets: [
-              {
-                label: "Verbrauch pro Intervall (kWh)",
-                data: diffData,
-                borderColor: "#f59e0b",
-                backgroundColor: "rgba(245,158,11,0.10)",
-                borderWidth: 2,
-                pointRadius: 2,
-                tension: 0.15,
-                fill: true,
-                yAxisID: "yDiff",
-                spanGaps: false,
-              },
-              {
-                label: "Kumuliert seit Bereichsstart (kWh)",
-                data: cumulData,
-                borderColor: "#6366f1",
-                backgroundColor: "rgba(99,102,241,0.08)",
-                borderWidth: 1.5,
-                pointRadius: 0,
-                tension: 0.2,
-                fill: false,
-                yAxisID: "yCumul",
-              },
-            ],
-          },
-          options: {
-            responsive: true,
-            interaction: { mode: "index", intersect: false },
-            scales: {
-              x: {
-                ticks: {
-                  maxRotation: 0,
-                  autoSkip: true,
-                  maxTicksLimit: 10,
-                  font: { size: 11 },
-                },
-              },
-              yDiff: {
-                position: "left",
-                title: { display: true, text: "kWh / Intervall", font: { size: 11 } },
-                beginAtZero: true,
-              },
-              yCumul: {
-                position: "right",
-                title: { display: true, text: "kWh kumuliert", font: { size: 11 } },
-                beginAtZero: true,
-                grid: { drawOnChartArea: false },
-              },
-            },
-            plugins: { legend: { display: false } },
-          },
-        });
-      }
-
-      // Implausible Strip
-      const rangeStart = new Date(filtered[0].timestamp).getTime();
-      const rangeEnd   = new Date(filtered[filtered.length - 1].timestamp).getTime();
-      renderStrip(implausibleTs, [rangeStart, rangeEnd]);
+      const centre = view.endMs - view.spanMs / 2;
+      view.spanMs = span;
+      view.endMs = Math.min(roundQuarter(centre + span / 2), latestEnd());
+      render();
     }
 
-    // ── Implausible Strip ─────────────────────────────────────────────
-    function renderStrip(timestamps, [rangeStart, rangeEnd] = []) {
+    function pan(direction) {
+      const end = currentEnd() + direction * view.spanMs / 2;
+      view.endMs = Math.min(roundQuarter(end), latestEnd());
+      view.live = false;
+      render();
+    }
+
+    function toggleLive() {
+      view.live = !view.live;
+      if (view.live) {
+        loadData();
+      } else {
+        view.endMs = latestEnd();
+        render();
+      }
+    }
+
+    function onRangeInput() {
+      const from = Date.parse(document.getElementById("from").value);
+      const to   = Date.parse(document.getElementById("to").value);
+      if (isNaN(from) || isNaN(to) || to <= from) {
+        render();   // shows the current window again
+        return;
+      }
+      setWindow(roundQuarter(from), roundQuarter(to));
+    }
+
+    // ── Series for the window ──────────────────────────────────────────
+    function seriesFor(bucket) {
+      if (!bucket) return intervals;
+      const key = `${bucket.n}${bucket.unit}`;
+      if (!bucketCache.has(key)) {
+        bucketCache.set(key, aggregate(intervals, t => floorTo(t, bucket), b => addStep(b, bucket)));
+      }
+      return bucketCache.get(key);
+    }
+
+    function bucketLabel(bucket) {
+      if (!bucket) return "15 min";
+      if (bucket.unit === "day") return bucket.n === 7 ? "Woche" : "Tag";
+      return `${bucket.n} h`;
+    }
+
+    // ── Render ─────────────────────────────────────────────────────────
+    const pad = n => String(n).padStart(2, "0");
+
+    // Local time as the value of <input type="datetime-local">.
+    function toInputValue(ms) {
+      const d = new Date(ms);
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function renderControls(start, end) {
+      document.querySelectorAll("#spans button").forEach(button => {
+        button.classList.toggle("active", Number(button.dataset.hours) * HOUR_MS === view.spanMs);
+      });
+      document.getElementById("live").classList.toggle("active", view.live);
+      for (const [id, ms] of [["from", start], ["to", end]]) {
+        const input = document.getElementById(id);
+        if (document.activeElement !== input) input.value = toInputValue(ms);
+      }
+    }
+
+    function render() {
+      const end = currentEnd();
+      const start = end - view.spanMs;
+      renderControls(start, end);
+
+      const bucket = view.spanMs / QUARTER_MS <= MAX_POINTS
+        ? null
+        : chooseStep(view.spanMs, MAX_POINTS, BUCKET_STEPS);
+      const shown = clip(seriesFor(bucket), start, end);
+      const cumulative = cumulativeWh(shown);
+
+      // A step line needs a point where the first step begins; every further
+      // point closes the interval that ends there.
+      powerPoints = shown.length
+        ? [{ x: shown[0].start, y: shown[0].watts, gap: shown[0].gap },
+           ...shown.map(i => ({ x: i.end, y: i.watts, start: i.start, gap: i.gap }))]
+        : [];
+      const cumulativePoints = shown.length
+        ? [{ x: shown[0].start, y: 0 },
+           ...shown.map((i, k) => ({ x: i.end, y: cumulative[k] / 1000, start: i.start }))]
+        : [];
+
+      chart.data.datasets[0].data = powerPoints;
+      chart.data.datasets[1].data = cumulativePoints;
+      chart.options.scales.x.min = start;
+      chart.options.scales.x.max = end;
+      chart.update("none");
+
+      document.getElementById("power-legend").textContent =
+        `Leistung (W), Mittel je ${bucketLabel(bucket)}`;
+
+      const status = [];
+      if (shown.length === 0) {
+        status.push("Keine Messwerte im Fenster.");
+      } else {
+        status.push(`${shown.length} Werte`);
+        status.push(`${(cumulative[cumulative.length - 1] / 1000).toLocaleString("de-DE", { maximumFractionDigits: 2 })} kWh im Fenster`);
+      }
+      if (loadedAt) status.push(`Stand ${formatTime(loadedAt)}`);
+      if (view.live) status.push("Live");
+      document.getElementById("status").textContent = status.join(" · ");
+
+      renderStrip(start, end);
+    }
+
+    // Marks of implausible entries, under the plot area of the chart.
+    function renderStrip(start, end) {
       const wrap  = document.getElementById("strip-wrap");
       const strip = document.getElementById("implausible-strip");
       strip.innerHTML = "";
 
-      if (!rangeStart || !rangeEnd || rangeStart === rangeEnd) {
-        wrap.style.display = "none";
-        return;
-      }
-
-      const inRange = timestamps.filter(ts => {
-        const t = new Date(ts).getTime();
-        return t >= rangeStart && t <= rangeEnd;
-      });
+      const inRange = implausibleTs
+        .map(ts => Date.parse(ts))
+        .filter(t => t >= start && t <= end);
 
       if (inRange.length === 0) {
         wrap.style.display = "none";
@@ -381,26 +496,112 @@
       }
 
       wrap.style.display = "block";
-      const span = rangeEnd - rangeStart;
+      const area = chart.chartArea;
+      strip.style.marginLeft = `${area.left}px`;
+      strip.style.width = `${area.right - area.left}px`;
 
-      inRange.forEach(ts => {
-        const pct = ((new Date(ts).getTime() - rangeStart) / span) * 100;
+      inRange.forEach(t => {
         const tick = document.createElement("div");
         tick.className = "implausible-tick";
-        tick.style.left = `${pct}%`;
-        tick.title = new Date(ts).toLocaleString("de-DE");
+        tick.style.left = `${((t - start) / (end - start)) * 100}%`;
+        tick.title = formatDateTime(t);
         strip.appendChild(tick);
       });
     }
 
-    // ── Load data ─────────────────────────────────────────────────────
-    // Called on page load and by the refresh button. The date filter stays
-    // as it is; only the data is fetched again.
+    // ── Chart ──────────────────────────────────────────────────────────
+    // Tooltip per interval: the hovered time lies in (start, x] of a point.
+    // Chart.js' own modes pick the nearest point, which is the neighbouring
+    // interval for half of each step.
+    Chart.Interaction.modes.interval = (chart, event) => {
+      const x = chart.scales.x.getValueForPixel(event.x);
+      const items = [];
+      chart.data.datasets.forEach((dataset, datasetIndex) => {
+        const index = dataset.data.findIndex(p => p.start !== undefined && p.start < x && x <= p.x);
+        if (index > 0) {
+          items.push({ element: chart.getDatasetMeta(datasetIndex).data[index], datasetIndex, index });
+        }
+      });
+      return items;
+    };
+
+    function createChart() {
+      const ctx = document.getElementById("chart").getContext("2d");
+      chart = new Chart(ctx, {
+        type: "line",
+        data: {
+          datasets: [
+            {
+              label: "Leistung",
+              data: [],
+              borderColor: "#f59e0b",
+              backgroundColor: "rgba(245,158,11,0.10)",
+              borderWidth: 2,
+              pointRadius: 0,
+              pointHoverRadius: 3,
+              // Each value holds for the whole interval up to its point.
+              stepped: "after",
+              fill: true,
+              yAxisID: "yPower",
+              segment: {
+                borderDash: ctx => (powerPoints[ctx.p1DataIndex] || {}).gap ? [5, 4] : undefined,
+              },
+            },
+            {
+              label: "Energie seit Fensterbeginn",
+              data: [],
+              borderColor: "#6366f1",
+              borderWidth: 1.5,
+              pointRadius: 0,
+              pointHoverRadius: 3,
+              fill: false,
+              yAxisID: "yCumul",
+            },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          interaction: { mode: "interval", intersect: false },
+          scales: {
+            x: timeScale({ font: { size: 11 } }),
+            yPower: {
+              position: "left",
+              title: { display: true, text: "W", font: { size: 11 } },
+              beginAtZero: true,
+              ticks: { callback: v => v.toLocaleString("de-DE") },
+            },
+            yCumul: {
+              position: "right",
+              title: { display: true, text: "kWh seit Fensterbeginn", font: { size: 11 } },
+              beginAtZero: true,
+              grid: { drawOnChartArea: false },
+            },
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                title: items => items.length ? formatRange(items[0].raw.start, items[0].raw.x) : "",
+                label: item => item.datasetIndex === 0
+                  ? `Leistung: ${Math.round(item.raw.y).toLocaleString("de-DE")} W${item.raw.gap ? " (Mittel über eine Lücke)" : ""}`
+                  : `Seit Fensterbeginn: ${item.raw.y.toLocaleString("de-DE", { maximumFractionDigits: 2 })} kWh`,
+              },
+            },
+          },
+        },
+      });
+
+      attachDragZoom(chart, (from, to) => setWindow(floorQuarter(from), ceilQuarter(to)));
+    }
+
+    // ── Load data ──────────────────────────────────────────────────────
+    // On page load, when live mode is switched on, and in live mode shortly
+    // after every quarter hour.
     async function loadData() {
-      const status  = document.getElementById("status");
-      const refresh = document.getElementById("refresh");
-      refresh.disabled = true;
-      refresh.textContent = "Lädt…";
+      if (loading) return;
+      loading = true;
       try {
         // no-store: always fetch fresh data, never from the browser cache
         const [absRes, implRes, statsRes] = await Promise.all([
@@ -413,35 +614,61 @@
           throw new Error("Fehler beim Laden der API-Daten");
         }
 
-        allEntries    = await absRes.json();
+        intervals     = toIntervals(await absRes.json());
         implausibleTs = await implRes.json();
         const stats   = await statsRes.json();
+        bucketCache   = new Map();
 
-        allDiffs = computeAllDiffs(allEntries);
-
-        const totalEl = document.getElementById("total-value");
-        totalEl.textContent = stats.total_since_start !== null
+        document.getElementById("total-value").textContent = stats.total_since_start !== null
           ? (stats.total_since_start / 1000).toFixed(1)
           : "–";
 
-        renderChart();
+        loadedAt = Date.now();
+        // The next quarter hour plus the delay, counted so that a load just
+        // after a quarter hour still waits for that quarter hour's entry.
+        nextFetchAt = floorQuarter(loadedAt - LIVE_FETCH_DELAY_MS) + QUARTER_MS + LIVE_FETCH_DELAY_MS;
+        render();
       } catch (err) {
-        status.textContent = `Fehler: ${err.message}`;
+        document.getElementById("status").textContent = `Fehler: ${err.message}`;
       } finally {
-        refresh.disabled = false;
-        refresh.textContent = "Aktualisieren";
+        loading = false;
       }
     }
 
-    // ── Events ────────────────────────────────────────────────────────
-    document.getElementById("from-date").addEventListener("change", renderChart);
-    document.getElementById("to-date").addEventListener("change", renderChart);
-    document.getElementById("reset-filter").addEventListener("click", () => {
-      document.getElementById("from-date").value = "";
-      document.getElementById("to-date").value   = "";
-      renderChart();
+    function liveTick() {
+      if (!view.live) return;
+      if (Date.now() >= nextFetchAt) loadData();
+      else render();
+    }
+
+    // ── Controls ───────────────────────────────────────────────────────
+    function spanLabel(hours) {
+      return hours >= 48 && hours % 24 === 0 ? `${hours / 24} T` : `${hours} h`;
+    }
+
+    function createSpanButtons() {
+      const group = document.getElementById("spans");
+      for (const hours of CONFIG.spans_h) {
+        const button = document.createElement("button");
+        button.textContent = spanLabel(hours);
+        button.dataset.hours = hours;
+        button.addEventListener("click", () => pickSpan(hours));
+        group.appendChild(button);
+      }
+    }
+
+    createSpanButtons();
+    createChart();
+    document.getElementById("zoom-out").addEventListener("click", zoomOut);
+    document.getElementById("back").addEventListener("click", () => pan(-1));
+    document.getElementById("forward").addEventListener("click", () => pan(1));
+    document.getElementById("live").addEventListener("click", toggleLive);
+    document.getElementById("from").addEventListener("change", onRangeInput);
+    document.getElementById("to").addEventListener("change", onRangeInput);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") liveTick();
     });
-    document.getElementById("refresh").addEventListener("click", loadData);
+    setInterval(liveTick, LIVE_TICK_MS);
 
     loadData();
   </script>
