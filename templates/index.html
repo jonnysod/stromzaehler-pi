@@ -111,6 +111,8 @@
 
     .controls button:hover { background: var(--bg); }
 
+    .controls button svg { display: block; margin: 0 auto; }
+
     .controls button.active {
       border-color: var(--indigo);
       color: var(--indigo);
@@ -241,7 +243,14 @@
   <div class="controls">
     <div class="group" id="spans"></div>
     <div class="group">
-      <button id="zoom-out" title="Rauszoomen: doppelte Fensterlänge">−</button>
+      <button id="zoom-out" title="Rauszoomen: doppelte Fensterlänge" aria-label="Rauszoomen">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor"
+             stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <circle cx="6.5" cy="6.5" r="4.75"/>
+          <line x1="10" y1="10" x2="14.5" y2="14.5"/>
+          <line x1="4.25" y1="6.5" x2="8.75" y2="6.5"/>
+        </svg>
+      </button>
     </div>
     <div class="group">
       <button id="back" title="Zurück um eine halbe Fensterlänge">◀</button>
