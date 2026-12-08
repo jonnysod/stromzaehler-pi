@@ -18,10 +18,6 @@ When jomjol has written correctly for about a week (from about 2026-12-08), in i
 - drop `--reader tesseract` and its cache in the test bench, and `tesseract-ocr` from the Runbook;
 - move "Tesseract as reader" to Architecture → Removed, with the reason from Architecture → Reader.
 
-### Phase 6: dashboard on the internet
-Deferred: reading the private data repo from outside needs a token, and the token must not reach the
-browser.
-
 ### Phase 7: spot price comparison and notifications
 Open: compare the fixed tariff with spot prices per quarter hour.
 
@@ -73,6 +69,8 @@ Open: compare the fixed tariff with spot prices per quarter hour.
 - **Elixir/OTP daemon** — far too much for a 512 MB Pi.
 - **ESP32-CAM** — no Linux, Python or git.
 - **Netlify PWA** — the token would reach the browser.
+- **Port forwarding to the dashboard** — it would put the Flask development server, without a
+  login, on the internet, and readings show when someone is at home.
 
 ### Ideas and improvements
 

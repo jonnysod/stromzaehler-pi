@@ -7,27 +7,25 @@ in `Architecture.md`; this file only says how to do things.
 
 | Where | Path |
 |---|---|
-| Mac, code | `~/dev/stromzaehler-pi` |
-| Mac, test data (no repo) | `~/dev/stromzaehler-testdaten/` |
-| Pi, code | `/home/jonny/stromzaehler-pi` |
-| Pi, data repo | `/home/jonny/stromzaehler-daten` |
-| Pi, Python for all meter scripts | `/home/jonny/venv-litert/bin/python` |
+| Mac, code | a clone of this repo |
+| Mac, test data (no repo) | `<testdata>/`, outside the repo |
+| Pi, code | `~/stromzaehler-pi` |
+| Pi, data repo | `~/stromzaehler-daten` |
+| Pi, Python for all meter scripts | `~/venv-litert/bin/python` |
 
-Code moves Mac → GitHub → Pi: commit and push on the Mac, `git pull` on the Pi.
+`<pi>` stands for the Pi's host name. Code moves Mac → GitHub → Pi: commit and push on the Mac,
+`git pull` on the Pi.
 
-Test data on the Mac:
-- `serie-20261115/`: 3669 photos, one per minute (15–18 Nov 2026), `referenz.csv` with 71 hand
-  readings (local time), `cache/` (reads per reader), `auswertung/`.
-- `kalib-20261201/`: 30 photos every 5 minutes (2026-12-01, camera at rest, includes a `d6` carry).
-- `kalib_20261201.jpg`, `kalib40.jpg`: single photos; the anchor fails on `kalib40.jpg`.
+The reference series `<testdata>/serie-20261115/`: 3669 photos, one per minute (15–18 Nov 2026),
+`referenz.csv` with 71 hand readings (local time), `cache/` (reads per reader), `auswertung/`.
 
 Copy photos for a check into the test data with `scp`. Don't upload them into a chat: the upload may
 recompress them.
 
 ## Pi setup
 
-- Debian 13, hostname `stromzaehler`, user `jonny` (not `pi`), locale `en_US.UTF-8`, editor `vi`.
-  SSH key `ed25519`, registered at GitHub (user `jonnysod`) as an authentication key.
+- Debian 13, locale `en_US.UTF-8`. The Pi pushes to the data repo over SSH: an `ed25519` key,
+  registered at GitHub as an authentication key.
 - Packages:
   ```bash
   sudo apt install git imagemagick tesseract-ocr python3-flask python3-rpi.gpio python3-numpy python3-venv
@@ -47,12 +45,15 @@ recompress them.
   ```bash
   cp config.example.py config.py
   ```
+- Data repo: clone it to `~/stromzaehler-daten`. Its `.gitignore`: `tick.lock`,
+  `tick_state.json`, `boundary.jpg`, `raw_frames.jsonl*`, `debug_crops/`.
+- Persistent journal (needed for the probes after a hang): `sudo mkdir -p /var/log/journal`.
 
 ## Cron and logs
 
 ```
-1-14,16-29,31-44,46-59 * * * *  /home/jonny/venv-litert/bin/python /home/jonny/stromzaehler-pi/tick.py 2>&1 | logger -t stromzaehler-tick
-0,15,30,45             * * * *  /home/jonny/venv-litert/bin/python /home/jonny/stromzaehler-pi/consolidate.py 2>&1 | logger -t stromzaehler-consolidate
+1-14,16-29,31-44,46-59 * * * *  $HOME/venv-litert/bin/python $HOME/stromzaehler-pi/tick.py 2>&1 | logger -t stromzaehler-tick
+0,15,30,45             * * * *  $HOME/venv-litert/bin/python $HOME/stromzaehler-pi/consolidate.py 2>&1 | logger -t stromzaehler-consolidate
 ```
 
 ```bash
@@ -64,7 +65,9 @@ Log times are UTC.
 ## Dashboard
 
 systemd service `stromzaehler-dashboard`, running with the **system Python** (`python3-flask`; it
-does not import `boxen.py`). Open `http://<pi>:5000`. Restart after any change to the code,
+does not import `boxen.py`). Open `http://<pi>:5000`; through a VPN use the full name with the
+home network's domain, because the tunnel may not carry the search domain. Restart after any
+change to the code,
 `config.py` or `templates/`, and after editing entries in the data repo by hand (the dashboard caches
 them). Files in `static/` are read on every request; reloading the page is enough:
 
@@ -77,7 +80,7 @@ sudo systemctl restart stromzaehler-dashboard
 A photo with exactly tick's settings (both LEDs, lens position, resolution):
 
 ```bash
-cd ~/stromzaehler-pi && ~/venv-litert/bin/python -c "from tick import _take_photo; _take_photo('/home/jonny/kalib.jpg')"
+cd ~/stromzaehler-pi && ~/venv-litert/bin/python -c "from tick import _take_photo; _take_photo('$HOME/kalib.jpg')"
 ```
 
 Test series: run `foto_serie.py` from cron once per minute; it uses the same capture as tick and
@@ -113,9 +116,8 @@ and see Backlog → Known defects about retention.
 Every change in the reading or value path is measured here before it goes to the Pi.
 
 ```bash
-cd ~/dev/stromzaehler-pi
-python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --reader jomjol --chained
-python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 --at '2026-11-16 04:00' --reader jomjol
+python3 eval_series.py <testdata>/serie-20261115 --reader jomjol --chained
+python3 replay_consolidate.py <testdata>/serie-20261115 --at '2026-11-16 04:00' --reader jomjol
 ```
 
 - `eval_series.py` replays every reference time and counts correct values, immediately and after the
@@ -127,27 +129,16 @@ python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 --at '
   `--max-power-w`): the jomjol cache keeps the raw model outputs, and the gate is applied when the
   frames are built. The cache key contains the reader and the anchor version.
 - `referenz.csv` uses local time. In an environment running in UTC (such as a Claude session VM),
-  prefix `TZ=Europe/Berlin`.
+  prefix `TZ=<local time zone>`.
 
 ## Claude sessions
 
-- Claude cannot push from a session (no SSH to GitHub): Claude commits locally on the Mac, Jonny
-  pushes. Commit author is `jonnysod`.
+- Claude cannot push from a session (no SSH to GitHub); it commits locally on the Mac.
 - git in a session needs permission to delete files in the repo folder. Without it, git leaves
   `.lock` files in `.git`, and the next git command fails with "File exists".
 - The session VM can run almost everything with its own venv (`read_boxes` with jomjol,
   `compute_value`, both test bench scripts, even `tick()` with a GPIO stub and copied photos). Only
   the camera and GPIO need the Pi.
-
-## Done once, do not repeat
-
-- 2026-12-01: data repo `stromzaehler-daten` deleted on GitHub and recreated (private); its history
-  starts with `chore: start production data`. Old ring buffer, raw frames and `debug_crops/`
-  removed.
-- Data repo `.gitignore`: `tick.lock`, `tick_state.json`, `boundary.jpg`, `raw_frames.jsonl*`,
-  `debug_crops/`.
-- Journal made persistent: `sudo mkdir -p /var/log/journal`.
-- venv recreated with `--system-site-packages`.
 
 ## Diagnosis rule of thumb
 
@@ -160,6 +151,7 @@ python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 --at '
 | Dashboard shows old data or an old layout | service not restarted after a change to the code, `config.py` or `templates/`, or after editing the data repo by hand (entries are cached); otherwise reload the page |
 | No entry at a quarter hour | `Z` unreadable and no reconstruction possible (the gap is intended), or a failed photo → `journalctl -t stromzaehler-consolidate` |
 | ssh "Operation timed out" | Pi hangs → Backlog, Known defects |
+| After a change of the home network: no name resolution on the Pi, push fails | the Pi keeps its old DHCP lease (routers often give several days) → `sudo reboot`. GitHub is IPv4 only; the commits stay local and go with the next push |
 | git fails with "File exists" on a `.lock` | a Claude session ran git without delete permission → remove the stale `.git/*.lock` |
 
 ## Pitfalls

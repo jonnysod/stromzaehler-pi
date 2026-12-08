@@ -28,4 +28,4 @@ Python.
 - Remove Tesseract once jomjol has written correctly for about a week, i.e. from about
   2026-12-08 (Backlog → Open plans).
 
-Then: phase 6 (dashboard on the internet) and phase 7 (spot price comparison).
+Then: phase 7 (spot price comparison).

@@ -8,8 +8,8 @@ only points to it.
 ### Meter
 
 Landis+Gyr roll counter (mechanical, AC): six black rolls `d1`–`d6` (whole kWh) and one red roll
-`Z` (0.1 kWh) in a white-framed window. It hangs in a hallway behind a door that is often open, so
-the ambient light changes all the time: the camera brings its own IR light.
+`Z` (0.1 kWh) in a white-framed window. The ambient light at the meter changes all the time, so
+the camera brings its own IR light.
 
 ### Raspberry Pi, camera, LEDs
 
@@ -244,7 +244,9 @@ No hash chain. `image_hash` is the fixed link between an entry and its photo.
 ## Interface
 
 ### Dashboard
-Flask on port 5000 in the local network. `GET /` (`index.html`, Chart.js), `GET
+Flask on port 5000 in the local network, without a login. Access from outside goes through a VPN
+into the home network (e.g. WireGuard on the router), never by exposing the port (Backlog → Decided,
+not built). `GET /` (`index.html`, Chart.js), `GET
 /api/data/absolute`, `/api/data/implausible`, `/api/data/stats`. The page loads all entries and
 navigates in the browser. The total in the header is `value_raw` in kWh with one decimal. The API
 requests bypass the browser cache. `config.py` and the template are loaded at start (restart:
