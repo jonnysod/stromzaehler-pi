@@ -16,7 +16,13 @@ When jomjol has written correctly for about a week (from about 2026-12-08), in i
 - switch `boxen_test.py` to jomjol; drop or switch `boxen_scan.py`; drop `measure_levels.py`;
 - remove `capture.py` and `MAX_PLAUSIBLE_INCREASE_PER_15_MIN`;
 - drop `--reader tesseract` and its cache in the test bench, and `tesseract-ocr` from the Runbook;
-- move "Tesseract as reader" to Architecture → Removed, with the reason from Architecture → Reader.
+- move "Tesseract as reader" to Architecture → Removed, with the reason from Architecture → Reader;
+- drop the kipp option `KIPP_RELATIVE_CONFIDENCE`: its code in `_try_kipp`,
+  `--kipp-relative-confidence` in `replay_consolidate.py` and the off/on loop in `eval_series.py`.
+  It only paid off with Tesseract (2026-12-09, `eval_series.py <testdata>/serie-20261115 --chained`,
+  corrected: Tesseract 49 off / 57 on, jomjol 71/71 either way), and it trusts confidence, which
+  does not separate right from wrong reads. With jomjol 85 % of the `Z` reads have conf 100, so the
+  bar is almost always 100. The Pi runs it with `True` until then.
 
 ### Phase 7: spot price comparison and notifications
 Open: compare the fixed tariff with spot prices per quarter hour.
