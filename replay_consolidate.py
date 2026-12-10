@@ -45,7 +45,7 @@ BOXES unmoved (separate cache).
 
 Examples:
   python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 \\
-      --at '2026-11-15 22:58' --buffer-size 15 --expected 0536682
+      --at '2026-11-15 22:58' --buffer-size 15 --expected 0123456
   python3 replay_consolidate.py <series dir> --at '2026-11-17 18:15' \\
       --reader tesseract --multi-crop-off --kipp-relative-confidence off \\
       --gate-min-conf 50
@@ -360,7 +360,7 @@ def main():
                    help=f"ring buffer size: use the last N photos up to the boundary frame "
                         f"(default {RING_BUFFER_SIZE} = production)")
     p.add_argument("--expected", default=None,
-                   help="meter reading on the last photo, 7 digits, e.g. 0536682; "
+                   help="meter reading on the last photo, 7 digits, e.g. 0123456; "
                         "without it the last photo is opened")
     p.add_argument("--no-open", action="store_true", help="never open the last photo")
     p.add_argument("--reader", choices=READERS, default=READER,
@@ -390,7 +390,7 @@ def main():
     a = p.parse_args()
 
     if a.expected is not None and (len(a.expected) != 7 or not a.expected.isdigit()):
-        p.error("--expected needs exactly 7 digits, e.g. 0536682")
+        p.error("--expected needs exactly 7 digits, e.g. 0123456")
     if not a.verbose:
         logging.getLogger("consolidate").setLevel(logging.WARNING)
 

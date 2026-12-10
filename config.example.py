@@ -87,7 +87,7 @@ MAX_POWER_W = 10000
 # Initial value read by hand, as a Wh integer, used when there is no
 # (plausible) measurement yet or the last one is older than
 # SEARCH_DAYS_FOR_PLAUSIBLE_DATA.
-# Example: reading 52983.8 kWh → seven digits 0529838 → 52983800 Wh
+# Example: reading 1234.5 kWh → seven digits 0012345 → 1234500 Wh
 INITIAL_VALUE = 0
 INITIAL_VALUE_TIMESTAMP = "2026-01-01T00:00:00Z"
 

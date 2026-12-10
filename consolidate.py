@@ -165,7 +165,7 @@ def _frame_digits(frame: dict) -> dict:
         d6 = round(9.98 - 0.05) = 10 -> 0. Not 9, so the carry ends:
         d5 = round(8.0039) = 8. Rounding down instead of subtracting the
         overhang would give d6 = 9.
-      Cascade 0536699 -> 0536700, Z = 9.77, d6 = 9.86, d5 = 6.64:
+      Cascade 0123499 -> 0123500, Z = 9.77, d6 = 9.86, d5 = 6.64:
         d6 = round(9.86 - 0.77) = 9, the carry continues;
         d5 = round(6.64 - 0.77) = 6, it ends; d4 and further left are rounded.
 
