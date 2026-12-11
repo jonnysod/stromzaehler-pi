@@ -139,8 +139,6 @@ python3 replay_consolidate.py <testdata>/serie-20261115 --at '2026-11-16 04:00' 
 ## Claude sessions
 
 - Claude cannot push from a session (no SSH to GitHub); it commits locally on the Mac.
-- git in a session needs permission to delete files in the repo folder. Without it, git leaves
-  `.lock` files in `.git`, and the next git command fails with "File exists".
 - The session VM can run almost everything with its own venv (`read_boxes` with jomjol,
   `compute_value`, both test bench scripts, even `tick()` with a GPIO stub and copied photos). Only
   the camera and GPIO need the Pi.
@@ -157,7 +155,6 @@ python3 replay_consolidate.py <testdata>/serie-20261115 --at '2026-11-16 04:00' 
 | No entry at a quarter hour | `Z` unreadable and no reconstruction possible (the gap is intended), or a failed photo → `journalctl -t stromzaehler-consolidate` |
 | ssh "Operation timed out" | Pi hangs → Backlog, Known defects |
 | After a change of the home network: no name resolution on the Pi, push fails | the Pi keeps its old DHCP lease (routers often give several days) → `sudo reboot`. GitHub is IPv4 only; the commits stay local and go with the next push |
-| git fails with "File exists" on a `.lock` | a Claude session ran git without delete permission → remove the stale `.git/*.lock` |
 
 ## Pitfalls
 

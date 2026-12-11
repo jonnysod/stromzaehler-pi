@@ -147,6 +147,10 @@ bench measures what runs in production, and a new constant reaches every machine
 A separate test configuration was rejected: a second source for the same parameters drifts apart.
 Parameters only the test and calibration tools use have their own section in `defaults.py`.
 
+`config.py` is optional instead of importing the defaults itself, so a test system needs no local
+file at all. The scripts report nothing about it on each run (tick runs every minute);
+`check_config.py` shows on demand which file is loaded and what it changes.
+
 ### Collecting: tick and consolidate
 
 #### The cron schedule gives exactly one photo per minute
