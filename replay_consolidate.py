@@ -8,7 +8,7 @@ Pipeline:
   photos  ->  read (--reader jomjol | tesseract)  ->  frames
           ->  ring buffer at --at  ->  compute_value  ->  per-frame trace + result
 
-Two readers, default READER from config.py:
+Two readers, default: the setting READER:
   jomjol    - one crop per box through the dig-cont model; the cache keeps the
               raw model outputs, the gate (Tor 1) is applied when the frames
               are built, so --gate-min-conf needs no re-reading
@@ -44,7 +44,7 @@ would skip it; it is reported while reading. --no-anchor-calculation reads
 BOXES unmoved (separate cache).
 
 Examples:
-  python3 replay_consolidate.py ~/dev/stromzaehler-testdaten/serie-20261115 \\
+  python3 replay_consolidate.py <series dir> \\
       --at '2026-11-15 22:58' --buffer-size 15 --expected 0123456
   python3 replay_consolidate.py <series dir> --at '2026-11-17 18:15' \\
       --reader tesseract --multi-crop-off --kipp-relative-confidence off \\
@@ -69,7 +69,7 @@ from boxen import (ANCHOR_VERSION, BOXES, JOMJOL_INPUT_VERSION, PAD, PSM, READER
                    REF_ANCHOR, AnchorError, _repo_path, jomjol_infer, jomjol_read,
                    locate_boxes, ocr_tif, process_box, read_box_variants,
                    select_max_conf, tesseract_read, TMP)
-from config import (GATE_MIN_CONF, JOMJOL_CLASS11_MODEL, JOMJOL_MODEL, READER,
+from settings import (GATE_MIN_CONF, JOMJOL_CLASS11_MODEL, JOMJOL_MODEL, READER,
                     RING_BUFFER_SIZE)
 from consolidate import _frame_tail_value, compute_value
 
@@ -364,7 +364,7 @@ def main():
                         "without it the last photo is opened")
     p.add_argument("--no-open", action="store_true", help="never open the last photo")
     p.add_argument("--reader", choices=READERS, default=READER,
-                   help=f"how the digits are read (default: config.py, {READER})")
+                   help=f"how the digits are read (default: settings, {READER})")
     p.add_argument("--multi-crop-off", action="store_true",
                    help="tesseract: live read (one crop per box) instead of multi-crop + rule v1")
     p.add_argument("--crop-step-px", type=int, default=10,
@@ -381,11 +381,11 @@ def main():
     p.add_argument("--gate-min-conf", "--kipp-min-confidence", type=int, default=None,
                    dest="gate_min_conf",
                    help="gate 1: minimum confidence for a read to count "
-                        "(default: GATE_MIN_CONF[reader] from config.py)")
+                        "(default: GATE_MIN_CONF[reader] from settings)")
     p.add_argument("--kipp-after", type=int, default=None,
-                   help="number of agreeing contradicting reads needed to kipp (default: config.py)")
+                   help="number of agreeing contradicting reads needed to kipp (default: settings)")
     p.add_argument("--max-power-w", type=int, default=None,
-                   help="override the step limit (default: config.py)")
+                   help="override the step limit (default: settings)")
     p.add_argument("--verbose", action="store_true", help="show consolidate logs")
     a = p.parse_args()
 

@@ -18,8 +18,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tick import _take_photo  # noqa: E402
+import settings  # noqa: E402
 
-SERIES_DIR = Path("/home/jonny/rohfotos")
+SERIES_DIR = Path(settings.SERIES_DIR)
 LOCK_PATH = SERIES_DIR / ".foto_serie.lock"
 LOG_PATH = SERIES_DIR / "foto_serie.log"
 

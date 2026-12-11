@@ -6,7 +6,7 @@ import hashlib
 import os
 from datetime import datetime, timedelta, timezone
 import RPi.GPIO as GPIO
-from config import (
+from settings import (
     DATA_REPO_DIR,
     INITIAL_VALUE,
     INITIAL_VALUE_TIMESTAMP,

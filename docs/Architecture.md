@@ -49,8 +49,8 @@ the camera brings its own IR light.
 | `stromzaehler-daten` | photos, `entry.json` | private |
 
 Readings with timestamps show when someone is at home. Photos and entries therefore stay in the
-private repo, and **`docs/` contains no readings or consumption values**; examples use made-up
-numbers.
+private repo, and **the code repo contains no readings or consumption values**; examples use
+made-up numbers. Nor does it contain user names or host names: paths start at `~`.
 
 ## Project structure
 
@@ -60,7 +60,9 @@ tick.py                per-minute collector
 consolidate.py         quarter-hour value, entry, commit and push; terms block at the top
 dashboard.py           Flask dashboard (templates/index.html)
 static/                dashboard modules: power.js, time_axis.js, drag_zoom.js
-config.example.py      template for config.py: every parameter, commented
+defaults.py            default of every parameter, commented
+settings.py            effective settings: defaults.py, overridden by the local config.py
+check_config.py        shows which config.py is loaded and what it changes
 models/                jomjol models; source, version, checksums, licence in models/README.md
 boxen_test.py          calibration: overlay, contact sheet, Tesseract check
 boxen_anchor.py        BOXES and REF_ANCHOR moved onto a given photo
@@ -135,6 +137,15 @@ data/20261201T204500Z/
   entry within `SEARCH_DAYS_FOR_PLAUSIBLE_DATA`.
 
 ## Architecture decisions
+
+### Configuration: defaults and machine values
+
+Every parameter has its default in `defaults.py`; the scripts read the effective values through
+`settings.py`. The optional `config.py` (not committed) holds only the values of one machine that
+differ, on the Pi the hand reading `INITIAL_VALUE`, never a parameter of the method. So the test
+bench measures what runs in production, and a new constant reaches every machine with `git pull`.
+A separate test configuration was rejected: a second source for the same parameters drifts apart.
+Parameters only the test and calibration tools use have their own section in `defaults.py`.
 
 ### Collecting: tick and consolidate
 
@@ -249,7 +260,7 @@ into the home network (e.g. WireGuard on the router), never by exposing the port
 not built). `GET /` (`index.html`, Chart.js), `GET
 /api/data/absolute`, `/api/data/implausible`, `/api/data/stats`. The page loads all entries and
 navigates in the browser. The total in the header is `value_raw` in kWh with one decimal. The API
-requests bypass the browser cache. `config.py` and the template are loaded at start (restart:
+requests bypass the browser cache. The settings and the template are loaded at start (restart:
 Runbook); `static/` is read on every request.
 
 - **Window:** a length and an end, or live (the end follows the running quarter hour). Quick picks

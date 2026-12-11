@@ -5,7 +5,7 @@ import threading
 from datetime import datetime
 from flask import Flask, render_template, jsonify
 
-from config import DATA_REPO_DIR, INITIAL_VALUE, DASHBOARD_SPANS_H, DASHBOARD_DEFAULT_SPAN_H
+from settings import DATA_REPO_DIR, INITIAL_VALUE, DASHBOARD_SPANS_H, DASHBOARD_DEFAULT_SPAN_H
 
 DATA_DIR = os.path.join(DATA_REPO_DIR, "data")
 

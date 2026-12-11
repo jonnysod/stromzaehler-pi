@@ -46,7 +46,7 @@ Terms:
   boundary     the quarter-hour mark; the boundary frame is frames[-1]
 
 Run via cron:
-  0,15,30,45 * * * *  /home/jonny/venv-litert/bin/python /home/jonny/stromzaehler-pi/consolidate.py
+  0,15,30,45 * * * *  $HOME/venv-litert/bin/python $HOME/stromzaehler-pi/consolidate.py
 """
 import hashlib
 import json
@@ -63,7 +63,7 @@ from typing import Optional
 # tick (camera/GPIO) is imported only in consolidate() and __main__, so the
 # pure core compute_value() can be imported without Pi hardware (replay on
 # the Mac).
-from config import (
+from settings import (
     DATA_REPO_DIR,
     RING_BUFFER_PATH,
     CONSOLIDATE_LOOKBACK,
@@ -942,7 +942,7 @@ class ValueResult:
 
 def _frames_reader(frames: list) -> str:
     """Reader that read the frames (field "reader" in the frame, otherwise
-    READER from config.py)."""
+    the setting READER)."""
     return (frames[-1].get("reader") if frames else None) or READER
 
 

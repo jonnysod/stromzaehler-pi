@@ -38,13 +38,16 @@ recompress them.
   python3 -m venv --system-site-packages ~/venv-litert
   ~/venv-litert/bin/pip install ai-edge-litert
   ```
-- `config.py`: copy from `config.example.py` and set `INITIAL_VALUE` / `INITIAL_VALUE_TIMESTAMP`
-  to a hand reading. When constants change, recreate it from `config.example.py`; it does not have
-  to stay backward compatible. Cron reads it every minute: prepare the new file next to it, carry
-  over every deviation `diff` shows, then swap it with `mv`.
-  ```bash
-  cp config.example.py config.py
+- `config.py` (optional, not committed): only the values of this machine that differ from
+  `defaults.py`, never parameters of the method. On the Pi that is the hand reading (made-up
+  example):
+  ```python
+  INITIAL_VALUE = 1234500
+  INITIAL_VALUE_TIMESTAMP = "2026-01-01T00:00:00Z"
   ```
+  New constants arrive with `git pull` through `defaults.py`; nothing has to be recreated.
+  `python3 check_config.py` shows which values `config.py` changes. Cron reads it every minute:
+  write a changed file next to it, then swap it with `mv`.
 - Data repo: clone it to `~/stromzaehler-daten`. Its `.gitignore`: `tick.lock`,
   `tick_state.json`, `boundary.jpg`, `raw_frames.jsonl*`, `debug_crops/`.
 - Persistent journal (needed for the probes after a hang): `sudo mkdir -p /var/log/journal`.
@@ -84,7 +87,7 @@ cd ~/stromzaehler-pi && ~/venv-litert/bin/python -c "from tick import _take_phot
 ```
 
 Test series: run `foto_serie.py` from cron once per minute; it uses the same capture as tick and
-names photos by UTC timestamp.
+names photos by UTC timestamp, in `SERIES_DIR`.
 
 Sharpness of a region (higher is sharper; `convert` on the Pi, `magick` on the Mac):
 
@@ -113,7 +116,9 @@ and see Backlog → Known defects about retention.
 
 ## Test bench
 
-Every change in the reading or value path is measured here before it goes to the Pi.
+Every change in the reading or value path is measured here before it goes to the Pi. A test system
+has no `config.py`, so it runs with the same defaults as the Pi; the Pi's `config.py` only holds
+values of its own machine.
 
 ```bash
 python3 eval_series.py <testdata>/serie-20261115 --reader jomjol --chained
@@ -147,7 +152,7 @@ python3 replay_consolidate.py <testdata>/serie-20261115 --at '2026-11-16 04:00' 
 | `AnchorError`, no frame for a minute | camera moved, or the band edge was not found → `anchor dx/dy` in the tick log; Calibration |
 | `ModuleNotFoundError` for `numpy` or `ai_edge_litert` | script ran with the system Python instead of the venv |
 | `ModuleNotFoundError: RPi` in the venv | venv created without `--system-site-packages` |
-| `ImportError` from `config` | `config.py` older than `config.example.py` → recreate it |
+| `warning: …config.py: not in defaults.py, ignored` | a name in `config.py` that `defaults.py` does not know (typo, removed constant) → fix or remove it; `python3 check_config.py` |
 | Dashboard shows old data or an old layout | service not restarted after a change to the code, `config.py` or `templates/`, or after editing the data repo by hand (entries are cached); otherwise reload the page |
 | No entry at a quarter hour | `Z` unreadable and no reconstruction possible (the gap is intended), or a failed photo → `journalctl -t stromzaehler-consolidate` |
 | ssh "Operation timed out" | Pi hangs → Backlog, Known defects |

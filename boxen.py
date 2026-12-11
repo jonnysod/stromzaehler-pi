@@ -2,7 +2,7 @@
 """
 Single source of truth for box calibration and digit reading.
 
-Two readers, switched by READER in config.py:
+Two readers, switched by the setting READER (see settings.py):
   jomjol    - CNN digit model from AI-on-the-edge (continuous value per roll)
   tesseract - OCR, one whole digit per box
 Both return the same format per box (see read_boxes), so consolidate does
@@ -40,7 +40,7 @@ import tempfile
 
 import numpy as np
 
-from config import GATE_MIN_CONF, JOMJOL_CLASS11_MODEL, JOMJOL_MODEL, READER
+from settings import GATE_MIN_CONF, JOMJOL_CLASS11_MODEL, JOMJOL_MODEL, READER
 
 READERS = ("jomjol", "tesseract")
 
@@ -500,7 +500,7 @@ def read_boxes(foto_path, debug_label=None, debug_dir=None, boxes=None, reader=N
       boxes       - boxes to read; None = locate_boxes(foto_path), i.e.
                     BOXES moved onto this photo (raises AnchorError if the
                     meter can't be located). Pass BOXES to read them unmoved.
-      reader      - "jomjol" | "tesseract"; None = READER from config.py
+      reader      - "jomjol" | "tesseract"; None = the setting READER
       debug_label - basic-format timestamp prefix, e.g. '20260625T143001Z'.
                     With debug_dir set, what the reader saw is copied to
                     {debug_dir}/{debug_label}_{boxname}.tif (Tesseract: the
@@ -573,7 +573,7 @@ _interpreters = {}   # model path -> Interpreter, loaded once per process
 
 
 def _repo_path(path):
-    """Model paths in config.py are relative to the repo, not to the cwd
+    """Model paths in the settings are relative to the repo, not to the cwd
     (cron starts in $HOME)."""
     if os.path.isabs(path):
         return path

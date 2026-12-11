@@ -21,7 +21,7 @@ it, exactly as consolidate() does. Without --chained every reference time is
 computed on its own, with one later run for the corrected value.
 
 Reads come from the replay_consolidate cache of the chosen --reader
-(default READER from config.py): jomjol (raw model outputs, gate applied
+(default: the setting READER): jomjol (raw model outputs, gate applied
 when the frames are built) or tesseract (multi-crop, selection rule v1).
 By default the cache for the CURRENT configuration is used and photos missing
 from it are read first (slow the first time). --cache evaluates an existing
@@ -29,11 +29,11 @@ cache file of that reader instead, e.g. an older configuration as a baseline,
 without reading.
 
 Examples:
-  python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115
-  python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --reader tesseract
-  python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --chained
-  python3 eval_series.py ~/dev/stromzaehler-testdaten/serie-20261115 --reader tesseract \\
-      --cache ~/dev/stromzaehler-testdaten/serie-20261115/cache/variants_multi_5e37d8a254.json
+  python3 eval_series.py <testdata>/serie-20261115
+  python3 eval_series.py <testdata>/serie-20261115 --reader tesseract
+  python3 eval_series.py <testdata>/serie-20261115 --chained
+  python3 eval_series.py <testdata>/serie-20261115 --reader tesseract \\
+      --cache <testdata>/serie-20261115/cache/variants_multi_5e37d8a254.json
 """
 import argparse
 import csv
@@ -43,7 +43,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from boxen import READERS
-from config import GATE_MIN_CONF, READER, RING_BUFFER_SIZE
+from settings import GATE_MIN_CONF, READER, RING_BUFFER_SIZE
 from consolidate import _compose_wh, _frame_idx_nearest, _resolve_tail_at, compute_value
 from replay_consolidate import (_cache_path, _utc, collect_photos, load_reads,
                                 select_reads, to_frames)
@@ -103,12 +103,12 @@ def main():
     p = argparse.ArgumentParser(description="Evaluate the photo series against referenz.csv.")
     p.add_argument("series", help="series directory with the photos and referenz.csv")
     p.add_argument("--reader", choices=READERS, default=READER,
-                   help=f"how the digits are read (default: config.py, {READER})")
+                   help=f"how the digits are read (default: settings, {READER})")
     p.add_argument("--cache", default=None,
                    help="evaluate this cache file (of --reader) instead of the one "
                         "for the current configuration")
     p.add_argument("--gate-min-conf", type=int, default=None,
-                   help="gate 1 (default: GATE_MIN_CONF[reader] from config.py)")
+                   help="gate 1 (default: GATE_MIN_CONF[reader] from settings)")
     p.add_argument("--no-anchor-calculation", action="store_true",
                    help="read BOXES unmoved (only without --cache)")
     p.add_argument("--jobs", type=int, default=os.cpu_count(),

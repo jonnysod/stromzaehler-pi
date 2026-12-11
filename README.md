@@ -1,6 +1,6 @@
 # stromzaehler-pi
 
-A Raspberry Pi photographs a mechanical electricity meter and reads its digits, either with the digit models of [AI-on-the-edge-device](https://github.com/jomjol/AI-on-the-edge-device) or with Tesseract OCR (`READER` in `config.py`). Every quarter hour it stores the reading as a Wh integer, together with the photo as evidence, in a (private) data repo. A local dashboard shows consumption.
+A Raspberry Pi photographs a mechanical electricity meter and reads its digits, either with the digit models of [AI-on-the-edge-device](https://github.com/jomjol/AI-on-the-edge-device) or with Tesseract OCR (`READER` in `defaults.py`). Every quarter hour it stores the reading as a Wh integer, together with the photo as evidence, in a (private) data repo. A local dashboard shows consumption.
 
 ## How it works
 

@@ -3,7 +3,7 @@
 Per-minute collector for the electricity meter.
 
 Run via cron:
-  1-14,16-29,31-44,46-59 * * * *  /home/jonny/venv-litert/bin/python /home/jonny/stromzaehler-pi/tick.py
+  1-14,16-29,31-44,46-59 * * * *  $HOME/venv-litert/bin/python $HOME/stromzaehler-pi/tick.py
 
 Per run (__main__):
   1. Take the exclusive lock (if taken: exit quietly)
@@ -23,7 +23,7 @@ Nothing is committed. No entry.json. That is consolidate()'s job.
 The lock is held by the caller - tick() never takes it itself (flock is not
 reentrant, and consolidate already holds it when it calls tick()).
 
-File paths (all gitignored, from config.py):
+File paths (all gitignored, from settings):
   RING_BUFFER_PATH    - active frame buffer (JSON)
   KEEP_PHOTO_PATH     - boundary photo for consolidate
   RAW_FRAMES_LOG_PATH - raw frame JSONL incl. raw (rotating)
@@ -43,7 +43,7 @@ from datetime import datetime, timezone
 import RPi.GPIO as GPIO
 
 from boxen import anchor_shift, locate_boxes, read_boxes
-from config import (
+from settings import (
     DATA_REPO_DIR,
     RING_BUFFER_PATH,
     RING_BUFFER_SIZE,
