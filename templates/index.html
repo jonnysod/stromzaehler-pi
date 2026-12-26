@@ -142,6 +142,17 @@
       .controls .range { margin-left: 0; }
     }
 
+    /* On small screens the controls that set the window directly fold away
+       behind a button that shows the window. Folded on every page load. */
+    #fold { display: none; }
+    #fold-toggle::after { content: " ▾"; }
+    .controls.open #fold-toggle::after { content: " ▴"; }
+
+    @media (max-width: 600px) {
+      #fold { display: flex; }
+      .controls:not(.open) .foldable { display: none; }
+    }
+
     /* ── Chart card ── */
     .chart-card {
       background: var(--surface);
@@ -241,8 +252,11 @@
   </header>
 
   <div class="controls">
-    <div class="group" id="spans"></div>
-    <div class="group">
+    <div class="group" id="fold">
+      <button id="fold-toggle" aria-expanded="false" aria-controls="spans range"></button>
+    </div>
+    <div class="group foldable" id="spans"></div>
+    <div class="group foldable">
       <button id="zoom-out" title="Rauszoomen: doppelte Fensterlänge" aria-label="Rauszoomen">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor"
              stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
@@ -259,7 +273,7 @@
     <div class="group">
       <button id="live" title="Fenster folgt den neuesten Daten">Live</button>
     </div>
-    <div class="group range">
+    <div class="group range foldable" id="range">
       <span class="group">
         <label for="from">Von</label>
         <input type="datetime-local" id="from" step="900">
@@ -438,6 +452,7 @@
         button.classList.toggle("active", Number(button.dataset.hours) * HOUR_MS === view.spanMs);
       });
       document.getElementById("live").classList.toggle("active", view.live);
+      document.getElementById("fold-toggle").textContent = formatRange(start, end);
       for (const [id, ms] of [["from", start], ["to", end]]) {
         const input = document.getElementById(id);
         if (document.activeElement !== input) input.value = toInputValue(ms);
@@ -668,6 +683,10 @@
 
     createSpanButtons();
     createChart();
+    document.getElementById("fold-toggle").addEventListener("click", () => {
+      const open = document.querySelector(".controls").classList.toggle("open");
+      document.getElementById("fold-toggle").setAttribute("aria-expanded", String(open));
+    });
     document.getElementById("zoom-out").addEventListener("click", zoomOut);
     document.getElementById("back").addEventListener("click", () => pan(-1));
     document.getElementById("forward").addEventListener("click", () => pan(1));

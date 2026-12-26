@@ -270,7 +270,9 @@ Runbook); `static/` is read on every request.
 - **Window:** a length and an end, or live (the end follows the running quarter hour). Quick picks
   (`DASHBOARD_SPANS_H`), zoom out (double length), ◀ ▶ (half a length), selecting a range in the
   chart (`static/drag_zoom.js`), and From/To. Window ends are quarter hours, the shortest window
-  is 1 h.
+  is 1 h. Below 600 px the quick picks, zoom out and From/To fold away behind a button that shows
+  the window, folded on every page load: on a phone they take half the screen, and dragging in the
+  chart does the same.
 - **Average power instead of energy per interval** (`static/power.js`): each interval between two
   plausible entries is drawn as its average power over the whole interval, as a step line. A
   missing entry gives one longer step with the right average instead of a spike with twice the
