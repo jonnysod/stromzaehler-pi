@@ -4,9 +4,10 @@
 
 ### Photo size in the data repo (next topic)
 About 270 KB × 96 photos a day ≈ 25 MB a day ≈ 9 GB a year. GitHub recommends repos below 1 GB,
-strongly below 5 GB. Options: crop roughly to the digit row and store grey (about 60 KB, at quality
-60 about 37 KB → 1.3–2 GB a year); a photo only every hour; photos locally or on a NAS with only
-the hash in the repo. To weigh against "verifiable": how much of the meter must a photo show to
+strongly below 5 GB. Every quarter hour keeps its photo: the dashboard shows the photos of a
+tapped interval (decided 2026-12-26). Options: crop roughly to the digit row and store grey (about
+60 KB, at quality 60 about 37 KB → 1.3–2 GB a year); photos locally or on a NAS with only the hash
+in the repo, where the dashboard must still reach them. To weigh against "verifiable": how much of the meter must a photo show to
 count as evidence?
 
 ### Remove Tesseract

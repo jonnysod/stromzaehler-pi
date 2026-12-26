@@ -262,7 +262,9 @@ No hash chain. `image_hash` is the fixed link between an entry and its photo.
 Flask on port 5000 in the local network, without a login. Access from outside goes through a VPN
 into the home network (e.g. WireGuard on the router), never by exposing the port (Backlog → Decided,
 not built). `GET /` (`index.html`, Chart.js), `GET
-/api/data/absolute`, `/api/data/implausible`, `/api/data/stats`. The page loads all entries and
+/api/data/absolute`, `/api/data/implausible`, `/api/data/stats`, and `GET /photo/<entry>`, the
+`foto.jpg` of one entry folder; the browser may keep it for a year, because a stored photo never
+changes. The page loads all entries and
 navigates in the browser. The total in the header is `value_raw` in kWh with one decimal. The API
 requests bypass the browser cache. The settings and the template are loaded at start (restart:
 Runbook); `static/` is read on every request.
@@ -282,6 +284,11 @@ Runbook); `static/` is read on every request.
 - **Time axis without a date adapter** (`static/time_axis.js`): a linear axis in ms with ticks on
   round local times. Days and months are counted on the calendar, because a day with a clock
   change has 23 or 25 hours.
+- **Tapping an interval** opens a panel below the chart; `drag_zoom.js` decides tap or drag, so a
+  drag never opens it. At 15-minute resolution it shows the photos of the two entries that bound
+  the interval, with their readings, to check a value against the meter; the photos load only
+  then. A bucket of an averaged view offers to zoom in instead, because its bounds need not be
+  entries.
 - **Live** reloads the data one minute after every quarter hour, when consolidate has written;
   in between the window only follows the clock.
 

@@ -3,13 +3,19 @@ import os
 import json
 import threading
 from datetime import datetime
-from flask import Flask, render_template, jsonify
+from flask import Flask, render_template, jsonify, send_from_directory, abort
 
 from settings import DATA_REPO_DIR, INITIAL_VALUE, DASHBOARD_SPANS_H, DASHBOARD_DEFAULT_SPAN_H
 
 DATA_DIR = os.path.join(DATA_REPO_DIR, "data")
 
 FOLDER_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%S"
+
+# The boundary photo consolidate stores in every entry folder.
+PHOTO_FILE = "foto.jpg"
+# consolidate never changes a stored photo (a revised entry changes only
+# value_raw and note), so the browser may keep photos for long.
+PHOTO_MAX_AGE_S = 365 * 24 * 60 * 60
 
 # Parsed entry.json per folder name. consolidate rewrites only the newest
 # entry: the run that writes entry N corrects entry N-1, and nothing touches
@@ -106,6 +112,17 @@ def index():
         "default_span_h": DASHBOARD_DEFAULT_SPAN_H,
     }
     return render_template("index.html", page_config=page_config)
+
+
+@app.route("/photo/<entry_name>")
+def photo(entry_name):
+    """The photo of one entry; entry_name is its folder name."""
+    try:
+        parse_folder_timestamp(entry_name)
+    except ValueError:
+        abort(404)
+    return send_from_directory(os.path.join(DATA_DIR, entry_name), PHOTO_FILE,
+                               max_age=PHOTO_MAX_AGE_S)
 
 
 @app.route("/api/data/absolute")

@@ -233,6 +233,57 @@
       transform: translateX(-50%);
     }
 
+    /* ── Detail of a tapped interval ── */
+    .detail {
+      margin-top: 0.75rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.8rem;
+    }
+
+    .detail-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      margin-bottom: 0.6rem;
+    }
+
+    .detail .muted { color: var(--muted); }
+
+    .detail button {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      border-radius: 6px;
+      padding: 0.3rem 0.65rem;
+      font-size: 0.8rem;
+      cursor: pointer;
+      color: var(--muted);
+    }
+
+    .photos {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.75rem;
+    }
+
+    @media (max-width: 600px) {
+      .photos { grid-template-columns: 1fr; }
+    }
+
+    .photos figure img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      background: var(--bg);
+    }
+
+    .photos figcaption {
+      color: var(--muted);
+      margin-top: 0.3rem;
+    }
+
     /* ── Status ── */
     .status {
       font-size: 0.75rem;
@@ -311,6 +362,8 @@
     </div>
 
     <div class="status" id="status">Lade Daten…</div>
+
+    <div class="detail" id="detail" hidden></div>
   </div>
 
   <script id="page-config" type="application/json">{{ page_config | tojson }}</script>
@@ -345,6 +398,7 @@
     };
 
     let intervals     = [];          // power.toIntervals over all plausible entries
+    let readings      = new Map();   // entry time (ms) -> meter reading (Wh)
     let implausibleTs = [];          // [ISO string, ...]
     let bucketCache   = new Map();   // bucket step -> aggregated intervals
     let loadedAt      = null;
@@ -432,6 +486,11 @@
       return bucketCache.get(key);
     }
 
+    // null: draw every interval (15 min); otherwise the bucket step.
+    function bucketFor(spanMs) {
+      return spanMs / QUARTER_MS <= MAX_POINTS ? null : chooseStep(spanMs, MAX_POINTS, BUCKET_STEPS);
+    }
+
     function bucketLabel(bucket) {
       if (!bucket) return "15 min";
       if (bucket.unit === "day") return bucket.n === 7 ? "Woche" : "Tag";
@@ -464,9 +523,7 @@
       const start = end - view.spanMs;
       renderControls(start, end);
 
-      const bucket = view.spanMs / QUARTER_MS <= MAX_POINTS
-        ? null
-        : chooseStep(view.spanMs, MAX_POINTS, BUCKET_STEPS);
+      const bucket = bucketFor(view.spanMs);
       const shown = clip(seriesFor(bucket), start, end);
       const cumulative = cumulativeWh(shown);
 
@@ -531,6 +588,81 @@
         tick.title = formatDateTime(t);
         strip.appendChild(tick);
       });
+    }
+
+    // ── Detail of a tapped interval ────────────────────────────────────
+    // At 15-minute resolution an interval runs between two entries, so it has
+    // a photo at each end. A bucket of an averaged view does not: its bounds
+    // need not be entries. It offers to zoom in instead.
+    // Two decimals: the reading resolves about 10 Wh, so the position of Z can
+    // be compared with the photo.
+    const kWh = wh => (wh / 1000).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const watts = w => `${Math.round(w).toLocaleString("de-DE")} W`;
+
+    // Entry time -> its folder name in the data repo (20261201T204500Z).
+    const entryName = ms => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+
+    function el(tag, props = {}, ...children) {
+      const node = Object.assign(document.createElement(tag), props);
+      node.append(...children);
+      return node;
+    }
+
+    function hideDetail() {
+      const panel = document.getElementById("detail");
+      panel.hidden = true;
+      panel.replaceChildren();
+    }
+
+    function detailHead(title, subtitle) {
+      const close = el("button", { textContent: "×", title: "Schließen" });
+      close.setAttribute("aria-label", "Schließen");
+      close.addEventListener("click", hideDetail);
+      return el("div", { className: "detail-head" },
+        el("div", {}, el("strong", { textContent: title }), " ", el("span", { className: "muted", textContent: subtitle })),
+        close);
+    }
+
+    function photoFigure(label, ms) {
+      const url = `/photo/${entryName(ms)}`;
+      const img = el("img", { src: url, alt: `Zählerfoto ${formatDateTime(ms)}` });
+      const link = el("a", { href: url, target: "_blank", rel: "noopener" }, img);
+      const figure = el("figure", {}, link,
+        el("figcaption", { textContent: `${label} ${formatTime(ms)} · Stand ${kWh(readings.get(ms))} kWh` }));
+      img.addEventListener("error", () => link.replaceWith(el("div", { className: "muted", textContent: "Kein Foto" })));
+      return figure;
+    }
+
+    function showDetail(x) {
+      const end = currentEnd();
+      const bucket = bucketFor(view.spanMs);
+      const series = bucket ? clip(seriesFor(bucket), end - view.spanMs, end) : intervals;
+      const interval = series.find(i => i.start < x && x <= i.end);
+      if (!interval) {
+        hideDetail();
+        return;
+      }
+
+      const panel = document.getElementById("detail");
+      const title = formatRange(interval.start, interval.end);
+      if (bucket) {
+        const zoom = el("button", { textContent: "Auf diesen Abschnitt zoomen" });
+        zoom.addEventListener("click", () => {
+          hideDetail();
+          setWindow(interval.start, interval.end);
+        });
+        panel.replaceChildren(
+          detailHead(title, `${watts(interval.watts)}, Mittel je ${bucketLabel(bucket)}`),
+          el("p", { className: "muted", textContent: "Fotos gibt es in der Ansicht je 15 min." }),
+          el("p", {}, zoom));
+      } else {
+        panel.replaceChildren(
+          detailHead(title, `${watts(interval.watts)}${interval.gap ? ", Mittel über eine Lücke" : ""}`),
+          el("div", { className: "photos" },
+            photoFigure("Anfang", interval.start),
+            photoFigure("Ende", interval.end)));
+      }
+      panel.hidden = false;
     }
 
     // ── Chart ──────────────────────────────────────────────────────────
@@ -617,7 +749,7 @@
         },
       });
 
-      attachDragZoom(chart, (from, to) => setWindow(floorQuarter(from), ceilQuarter(to)));
+      attachDragZoom(chart, (from, to) => setWindow(floorQuarter(from), ceilQuarter(to)), showDetail);
     }
 
     // ── Load data ──────────────────────────────────────────────────────
@@ -638,7 +770,9 @@
           throw new Error("Fehler beim Laden der API-Daten");
         }
 
-        intervals     = toIntervals(await absRes.json());
+        const entries = await absRes.json();
+        intervals     = toIntervals(entries);
+        readings      = new Map(entries.map(e => [Date.parse(e.timestamp), e.value]));
         implausibleTs = await implRes.json();
         const stats   = await statsRes.json();
         bucketCache   = new Map();

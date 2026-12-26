@@ -2,7 +2,9 @@
 //
 // Knows only the chart and its x axis. What a selection means (a new window,
 // leaving live mode) is up to the caller: onSelect(fromValue, toValue) gets
-// the two x values, smaller first.
+// the two x values, smaller first. A drag shorter than MIN_SELECTION_PX is a
+// tap; the optional onTap(value) gets its x value. Both decisions live here,
+// so a drag never also counts as a tap.
 //
 // The canvas must sit in a positioned element (e.g. position: relative) that
 // contains nothing else; the selection is drawn as an absolutely positioned
@@ -11,10 +13,10 @@
 // vertical scrolling for the page (touch-action: pan-y) and a horizontal swipe
 // selects.
 
-// Below this width a drag counts as a click, so the tooltip stays usable.
+// Below this width a drag counts as a tap, so the tooltip stays usable.
 const MIN_SELECTION_PX = 5;
 
-export function attachDragZoom(chart, onSelect) {
+export function attachDragZoom(chart, onSelect, onTap = null) {
   const canvas = chart.canvas;
   canvas.style.touchAction = "pan-y";
 
@@ -74,8 +76,11 @@ export function attachDragZoom(chart, onSelect) {
     const x1 = startX;
     const x2 = chartX(event);
     end();
-    if (Math.abs(x2 - x1) < MIN_SELECTION_PX) return;
     const scale = chart.scales.x;
+    if (Math.abs(x2 - x1) < MIN_SELECTION_PX) {
+      if (onTap) onTap(scale.getValueForPixel(x1));
+      return;
+    }
     const a = scale.getValueForPixel(x1);
     const b = scale.getValueForPixel(x2);
     onSelect(Math.min(a, b), Math.max(a, b));
